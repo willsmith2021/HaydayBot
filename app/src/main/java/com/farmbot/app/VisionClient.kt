@@ -15,25 +15,21 @@ import java.net.URL
 import kotlin.math.roundToInt
 
 sealed class Action {
-    /** Tap once, or [repeat] times in a row (e.g. a price "-" button). */
     data class Tap(val x: Float, val y: Float, val repeat: Int = 1) : Action()
     data class Swipe(val points: List<PointF>) : Action()
     object ZoomOut : Action()
 }
 
-/** What the bot is trying to do right now. */
 enum class Goal { SURVEY, FARM, SELL }
 
 data class BotSettings(val crop: String, val sellPrice: Int, val keepInSilo: Int)
 
-/** One answer from the vision model. Coordinates are in the sent image's pixels. */
 data class Decision(
     val screen: String,
     val actions: List<Action>,
     val nextCheckSeconds: Int,
     val note: String,
     val goalDone: Boolean,
-    /** SURVEY results, in the sent image's pixels. */
     val ripeFields: List<PointF>,
     val emptyFields: List<PointF>,
     val growingCount: Int,
@@ -43,8 +39,11 @@ data class Decision(
     val imageHeight: Int,
 )
 
-/** Sends a screenshot to the Claude Messages API and parses its JSON plan. */
-class VisionClient(private val apiKey: String, private val model: String) {
+/** Sends a screenshot to the Gemini API and parses its JSON plan. */
+class VisionClient(private val apiKey: String, modelIn: String) {
+
+    // Force Gemini even if the app still shows the old Claude model name.
+    private val model: String = if (modelIn.startsWith("gemini", ignoreCase = true)) modelIn else "gemini-1.5-flash"
 
     companion object {
         private const val SEND_WIDTH = 1024
@@ -63,7 +62,7 @@ class VisionClient(private val apiKey: String, private val model: String) {
         else history.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n")
 
         val goalText = when (goal) {
-            Goal.SURVEY -> "CURRENT GOAL: SURVEY - do not harvest or plant yet. List every field: which have ripe ${settings.crop}, which are empty, how many are still growing." 
+            Goal.SURVEY -> "CURRENT GOAL: SURVEY - do not harvest or plant yet. List every field: which have ripe ${settings.crop}, which are empty, how many are still growing."
             Goal.FARM -> "CURRENT GOAL: FARM - harvest ripe ${settings.crop} and replant empty fields with ${settings.crop}."
             Goal.SELL -> "CURRENT GOAL: SELL - your only job is to OPEN the roadside shop (tap the market stall with the red-and-white awning). The bot does the selling itself once the shop window is open. If a different window is open, close it with its red X first."
         }
@@ -76,47 +75,18 @@ class VisionClient(private val apiKey: String, private val model: String) {
             What should happen next? Reply with JSON only.
         """.trimIndent()
 
-        val body = JSONObject()
-            .put("model", model)
-            .put("max_tokens", 1024)
-            .put("system", systemPrompt(w, h, settings))
-            .put("messages", JSONArray().put(
-                JSONObject().put("role", "user").put("content", JSONArray()
-                    .put(JSONObject().put("type", "image").put("source", JSONObject()
-                        .put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
-                    .put(JSONObject().put("type", "text").put("text", userText)))
-            ))
+        val reply = callGemini(
+            prompt = userText,
+            imageBase64 = b64,
+            mimeType = "image/jpeg",
+            maxTokens = 1024,
+            enforceJson = true,
+            systemInstruction = systemPrompt(w, h, settings)
+        ) ?: throw IOException("Gemini returned no candidates")
 
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            doOutput = true
-            setRequestProperty("x-api-key", apiKey)
-            setRequestProperty("anthropic-version", "2023-06-01")
-            setRequestProperty("content-type", "application/json")
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        val code = conn.responseCode
-        val response = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.use { it.readText() } ?: ""
-        conn.disconnect()
-        if (code !in 200..299) throw IOException("API error $code: ${response.take(300)}")
-
-        val content = JSONObject(response).getJSONArray("content")
-        val text = buildString {
-            for (i in 0 until content.length()) {
-                val part = content.getJSONObject(i)
-                if (part.optString("type") == "text") append(part.optString("text"))
-            }
-        }
-        return parse(text, w, h)
+        return parse(reply, w, h)
     }
 
-    /**
-     * Asks the model where one specific thing is on screen. Returns its pixel position
-     * in the full frame, or null if it isn't visible.
-     */
     fun locate(frame: Bitmap, what: String): PointF? {
         val w = SEND_WIDTH
         val h = (frame.height * SEND_WIDTH.toFloat() / frame.width).roundToInt()
@@ -125,22 +95,13 @@ class VisionClient(private val apiKey: String, private val model: String) {
         val b64 = Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
         val prompt = "Hay Day screenshot, $w x $h pixels, faint grid every $GRID px labelled with coordinates. " +
             "Find $what. Reply with ONLY JSON {\"x\":..,\"y\":..} giving its centre in pixels, or {\"x\":-1,\"y\":-1} if it is not visible."
-        val body = JSONObject().put("model", model).put("max_tokens", 60).put("messages", JSONArray().put(
-            JSONObject().put("role", "user").put("content", JSONArray()
-                .put(JSONObject().put("type", "image").put("source", JSONObject()
-                    .put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
-                .put(JSONObject().put("type", "text").put("text", prompt)))))
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 40_000; doOutput = true
-            setRequestProperty("x-api-key", apiKey)
-            setRequestProperty("anthropic-version", "2023-06-01")
-            setRequestProperty("content-type", "application/json")
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
-        val reply = JSONObject(text).getJSONArray("content").optJSONObject(0)?.optString("text") ?: return null
+
+        val reply = try {
+            callGemini(prompt, b64, "image/jpeg", 100, enforceJson = true)
+        } catch (e: Exception) {
+            return null
+        } ?: return null
+
         val a = reply.indexOf('{'); val b = reply.lastIndexOf('}')
         if (a < 0 || b <= a) return null
         val j = JSONObject(reply.substring(a, b + 1))
@@ -149,10 +110,6 @@ class VisionClient(private val apiKey: String, private val model: String) {
         return PointF(x * frame.width / w, y * frame.height / h)
     }
 
-    /**
-     * Bounding boxes of every game object in a 960x540 screenshot, for training the on-device detector.
-     * Returns a JSONArray of {"label","x1","y1","x2","y2"} in the image's pixels, or null on failure.
-     */
     fun labelObjects(img: Bitmap): JSONArray? {
         val w = img.width; val h = img.height
         val gridded = drawGrid(img)
@@ -170,54 +127,96 @@ class VisionClient(private val apiKey: String, private val model: String) {
             Each field plot gets its own box. Skip objects that are mostly hidden.
             Reply with ONLY JSON: {"objects":[{"label":"field_ripe","x1":0,"y1":0,"x2":0,"y2":0}]}
         """.trimIndent()
-        val body = JSONObject().put("model", model).put("max_tokens", 4096).put("messages", JSONArray().put(
-            JSONObject().put("role", "user").put("content", JSONArray()
-                .put(JSONObject().put("type", "image").put("source", JSONObject()
-                    .put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
-                .put(JSONObject().put("type", "text").put("text", prompt)))))
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 120_000; doOutput = true
-            setRequestProperty("x-api-key", apiKey)
-            setRequestProperty("anthropic-version", "2023-06-01")
-            setRequestProperty("content-type", "application/json")
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
-        val reply = JSONObject(text).getJSONArray("content").optJSONObject(0)?.optString("text") ?: return null
+
+        val reply = try {
+            callGemini(prompt, b64, "image/jpeg", 4096, enforceJson = true)
+        } catch (e: Exception) {
+            return null
+        } ?: return null
+
         val a = reply.indexOf('{'); val b = reply.lastIndexOf('}')
         if (a < 0 || b <= a) return null
         return runCatching { JSONObject(reply.substring(a, b + 1)).getJSONArray("objects") }.getOrNull()
     }
 
-    /** Reads a single number from a small screenshot crop (e.g. the silo wheat count). */
     fun readNumber(crop: Bitmap): Int? {
         val big = Bitmap.createScaledBitmap(crop, crop.width * 3, crop.height * 3, true)
         val png = ByteArrayOutputStream().also { big.compress(Bitmap.CompressFormat.PNG, 100, it) }
         val b64 = Base64.encodeToString(png.toByteArray(), Base64.NO_WRAP)
-        val body = JSONObject()
-            .put("model", model)
-            .put("max_tokens", 10)
-            .put("messages", JSONArray().put(
-                JSONObject().put("role", "user").put("content", JSONArray()
-                    .put(JSONObject().put("type", "image").put("source", JSONObject()
-                        .put("type", "base64").put("media_type", "image/png").put("data", b64)))
-                    .put(JSONObject().put("type", "text").put("text",
-                        "This is a crop from the game Hay Day showing an item count. Reply with only the number, digits only.")))
-            ))
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 30_000; doOutput = true
-            setRequestProperty("x-api-key", apiKey)
-            setRequestProperty("anthropic-version", "2023-06-01")
-            setRequestProperty("content-type", "application/json")
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
-        val reply = JSONObject(text).getJSONArray("content").optJSONObject(0)?.optString("text") ?: return null
+        val prompt = "This is a crop from the game Hay Day showing an item count. Reply with only the number, digits only."
+
+        val reply = try {
+            callGemini(prompt, b64, "image/png", 20, enforceJson = false)
+        } catch (e: Exception) {
+            return null
+        } ?: return null
+
         return Regex("\\d+").find(reply)?.value?.toIntOrNull()
+    }
+
+    /** Shared Gemini transport. Returns the text of the first candidate, or null. */
+    private fun callGemini(
+        prompt: String,
+        imageBase64: String?,
+        mimeType: String,
+        maxTokens: Int,
+        enforceJson: Boolean,
+        systemInstruction: String? = null,
+    ): String? {
+        val parts = JSONArray()
+        if (imageBase64 != null) {
+            parts.put(JSONObject().put("inlineData", JSONObject()
+                .put("mimeType", mimeType)
+                .put("data", imageBase64)))
+        }
+        parts.put(JSONObject().put("text", prompt))
+
+        val genConfig = JSONObject()
+            .put("maxOutputTokens", maxTokens)
+            .put("temperature", 0.1)
+        if (enforceJson) genConfig.put("responseMimeType", "application/json")
+
+        val body = JSONObject()
+            .put("contents", JSONArray().put(JSONObject()
+                .put("role", "user")
+                .put("parts", parts)))
+            .put("generationConfig", genConfig)
+
+        if (systemInstruction != null) {
+            body.put("systemInstruction", JSONObject()
+                .put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
+        }
+
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 20_000
+            readTimeout = 120_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) throw IOException("Gemini API error $code: ${text.take(400)}")
+
+            val json = JSONObject(text)
+            val candidates = json.optJSONArray("candidates") ?: return null
+            if (candidates.length() == 0) return null
+            val partsArr = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts") ?: return null
+
+            val sb = StringBuilder()
+            for (i in 0 until partsArr.length()) {
+                val p = partsArr.getJSONObject(i)
+                if (p.has("text")) sb.append(p.optString("text", ""))
+            }
+            return sb.toString()
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun parse(text: String, w: Int, h: Int): Decision {
@@ -278,7 +277,6 @@ class VisionClient(private val apiKey: String, private val model: String) {
         )
     }
 
-    /** Faint coordinate grid so the model can give accurate pixel positions. */
     private fun drawGrid(src: Bitmap): Bitmap {
         val bmp = src.copy(Bitmap.Config.ARGB_8888, true)
         val c = Canvas(bmp)
