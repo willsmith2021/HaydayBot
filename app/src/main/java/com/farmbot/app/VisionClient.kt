@@ -15,25 +15,21 @@ import java.net.URL
 import kotlin.math.roundToInt
 
 sealed class Action {
-    /** Tap once, or [repeat] times in a row (e.g. a price "-" button). */
     data class Tap(val x: Float, val y: Float, val repeat: Int = 1) : Action()
     data class Swipe(val points: List<PointF>) : Action()
     object ZoomOut : Action()
 }
 
-/** What the bot is trying to do right now. */
 enum class Goal { SURVEY, FARM, SELL }
 
 data class BotSettings(val crop: String, val sellPrice: Int, val keepInSilo: Int)
 
-/** One answer from the vision model. Coordinates are in the sent image's pixels. */
 data class Decision(
     val screen: String,
     val actions: List<Action>,
     val nextCheckSeconds: Int,
     val note: String,
     val goalDone: Boolean,
-    /** SURVEY results, in the sent image's pixels. */
     val ripeFields: List<PointF>,
     val emptyFields: List<PointF>,
     val growingCount: Int,
@@ -43,12 +39,13 @@ data class Decision(
     val imageHeight: Int,
 )
 
-/** Sends a screenshot to the Claude Messages API and parses its JSON plan. */
 class VisionClient(private val apiKey: String, private val model: String) {
 
     companion object {
         private const val SEND_WIDTH = 1024
         private const val GRID = 64
+        // رابط LLMsRelay
+        private const val BASE_URL = "https://api.llmsrelay.com/v1/messages"
     }
 
     fun decide(frame: Bitmap, goal: Goal, settings: BotSettings, history: List<String>, survey: String? = null): Decision {
@@ -63,7 +60,7 @@ class VisionClient(private val apiKey: String, private val model: String) {
         else history.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n")
 
         val goalText = when (goal) {
-            Goal.SURVEY -> "CURRENT GOAL: SURVEY - do not harvest or plant yet. List every field: which have ripe ${settings.crop}, which are empty, how many are still growing." 
+            Goal.SURVEY -> "CURRENT GOAL: SURVEY - do not harvest or plant yet. List every field: which have ripe ${settings.crop}, which are empty, how many are still growing."
             Goal.FARM -> "CURRENT GOAL: FARM - harvest ripe ${settings.crop} and replant empty fields with ${settings.crop}."
             Goal.SELL -> "CURRENT GOAL: SELL - your only job is to OPEN the roadside shop (tap the market stall with the red-and-white awning). The bot does the selling itself once the shop window is open. If a different window is open, close it with its red X first."
         }
@@ -87,11 +84,12 @@ class VisionClient(private val apiKey: String, private val model: String) {
                     .put(JSONObject().put("type", "text").put("text", userText)))
             ))
 
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
+        val conn = (URL(BASE_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
+            connectTimeout = 20_000
             readTimeout = 60_000
             doOutput = true
+            setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("x-api-key", apiKey)
             setRequestProperty("anthropic-version", "2023-06-01")
             setRequestProperty("content-type", "application/json")
@@ -101,7 +99,7 @@ class VisionClient(private val apiKey: String, private val model: String) {
         val response = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.use { it.readText() } ?: ""
         conn.disconnect()
-        if (code !in 200..299) throw IOException("API error $code: ${response.take(300)}")
+        if (code !in 200..299) throw IOException("Relay error $code: ${response.take(300)}")
 
         val content = JSONObject(response).getJSONArray("content")
         val text = buildString {
@@ -113,10 +111,6 @@ class VisionClient(private val apiKey: String, private val model: String) {
         return parse(text, w, h)
     }
 
-    /**
-     * Asks the model where one specific thing is on screen. Returns its pixel position
-     * in the full frame, or null if it isn't visible.
-     */
     fun locate(frame: Bitmap, what: String): PointF? {
         val w = SEND_WIDTH
         val h = (frame.height * SEND_WIDTH.toFloat() / frame.width).roundToInt()
@@ -130,8 +124,9 @@ class VisionClient(private val apiKey: String, private val model: String) {
                 .put(JSONObject().put("type", "image").put("source", JSONObject()
                     .put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
                 .put(JSONObject().put("type", "text").put("text", prompt)))))
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
+        val conn = (URL(BASE_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 40_000; doOutput = true
+            setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("x-api-key", apiKey)
             setRequestProperty("anthropic-version", "2023-06-01")
             setRequestProperty("content-type", "application/json")
@@ -149,10 +144,6 @@ class VisionClient(private val apiKey: String, private val model: String) {
         return PointF(x * frame.width / w, y * frame.height / h)
     }
 
-    /**
-     * Bounding boxes of every game object in a 960x540 screenshot, for training the on-device detector.
-     * Returns a JSONArray of {"label","x1","y1","x2","y2"} in the image's pixels, or null on failure.
-     */
     fun labelObjects(img: Bitmap): JSONArray? {
         val w = img.width; val h = img.height
         val gridded = drawGrid(img)
@@ -161,13 +152,10 @@ class VisionClient(private val apiKey: String, private val model: String) {
         val prompt = """
             Hay Day screenshot, $w x $h pixels, faint grid every $GRID px labelled with coordinates.
             Draw a tight bounding box around EVERY visible instance of these objects (use exactly these labels):
-            field_ripe (one field plot with tall golden wheat), field_growing (plot with green sprouts),
-            field_empty (bare brown ploughed plot), sickle, seed_wheat, seed_corn, seed_carrot, seed_soybean,
-            seed_sugarcane, seed_other, plus_button (round yellow/orange button with a white +),
-            speedup_button (lightning bolt button), diamond_button (any button showing a diamond price),
-            close_x (red round X), shop_stall (roadside shop on the farm), crate_empty, crate_listed, crate_sold,
-            price_min_button, advertise_button, put_on_sale_button, popup_window, silo, barn, truck.
-            Each field plot gets its own box. Skip objects that are mostly hidden.
+            field_ripe, field_growing, field_empty, sickle, seed_wheat, seed_corn, seed_carrot, seed_soybean,
+            seed_sugarcane, seed_other, plus_button, speedup_button, diamond_button, close_x, shop_stall,
+            crate_empty, crate_listed, crate_sold, price_min_button, advertise_button, put_on_sale_button,
+            popup_window, silo, barn, truck.
             Reply with ONLY JSON: {"objects":[{"label":"field_ripe","x1":0,"y1":0,"x2":0,"y2":0}]}
         """.trimIndent()
         val body = JSONObject().put("model", model).put("max_tokens", 4096).put("messages", JSONArray().put(
@@ -175,8 +163,9 @@ class VisionClient(private val apiKey: String, private val model: String) {
                 .put(JSONObject().put("type", "image").put("source", JSONObject()
                     .put("type", "base64").put("media_type", "image/jpeg").put("data", b64)))
                 .put(JSONObject().put("type", "text").put("text", prompt)))))
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
+        val conn = (URL(BASE_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 120_000; doOutput = true
+            setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("x-api-key", apiKey)
             setRequestProperty("anthropic-version", "2023-06-01")
             setRequestProperty("content-type", "application/json")
@@ -191,7 +180,6 @@ class VisionClient(private val apiKey: String, private val model: String) {
         return runCatching { JSONObject(reply.substring(a, b + 1)).getJSONArray("objects") }.getOrNull()
     }
 
-    /** Reads a single number from a small screenshot crop (e.g. the silo wheat count). */
     fun readNumber(crop: Bitmap): Int? {
         val big = Bitmap.createScaledBitmap(crop, crop.width * 3, crop.height * 3, true)
         val png = ByteArrayOutputStream().also { big.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -206,8 +194,9 @@ class VisionClient(private val apiKey: String, private val model: String) {
                     .put(JSONObject().put("type", "text").put("text",
                         "This is a crop from the game Hay Day showing an item count. Reply with only the number, digits only.")))
             ))
-        val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
+        val conn = (URL(BASE_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; connectTimeout = 15_000; readTimeout = 30_000; doOutput = true
+            setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("x-api-key", apiKey)
             setRequestProperty("anthropic-version", "2023-06-01")
             setRequestProperty("content-type", "application/json")
@@ -278,7 +267,6 @@ class VisionClient(private val apiKey: String, private val model: String) {
         )
     }
 
-    /** Faint coordinate grid so the model can give accurate pixel positions. */
     private fun drawGrid(src: Bitmap): Bitmap {
         val bmp = src.copy(Bitmap.Config.ARGB_8888, true)
         val c = Canvas(bmp)
@@ -310,38 +298,24 @@ class VisionClient(private val apiKey: String, private val model: String) {
         - ripe_fields: the centre of every field with ripe ${st.crop} (tall golden-yellow stalks, ready to cut).
         - empty_fields: the centre of every empty field (bare brown soil).
         - growing_count: how many fields still have green, unripe crops.
-        - fields_hidden: true if some fields are cut off at a screen edge or hidden behind buildings/menus. If so, you may return a zoom_out action, or a swipe on open grass to bring them into view; otherwise no actions.
-        - Close any pop-up first (that tap is allowed).
+        - fields_hidden: true if some fields are cut off at a screen edge or hidden behind buildings/menus.
+        - Close any pop-up first.
 
         GOAL: FARM
-        - If the roadside shop, a sale screen or any other window is open, close it with its red X first.
-        - The user message lists the fields the survey found. Use that list so EVERY ripe field is harvested and EVERY empty field is planted, in as few swipes as possible.
-        - Harvest: tap ONE field with ripe ${st.crop} (golden-yellow). A sickle icon appears next to it. Next turn, swipe starting ON the sickle and passing over the centre of every ripe field.
-        - Plant: tap ONE empty field (bare brown soil). A seed menu appears next to it. Next turn, swipe starting ON the ${st.crop} seed and passing over the centre of every empty field.
-        - Growing crops show small green sprouts; leave them alone.
-        - If fields are cut off at the screen edge or look large, return a zoom_out action.
-        - If the silo or barn is full message appears, close it and set goal_done true.
-        - Set goal_done true when there is nothing ripe to harvest and no empty field to plant (everything is growing). Then also set next_check_seconds to the seconds until the crops are ready (wheat 120, corn 300, carrot 600, soybean 1200, sugarcane 1800; unsure: 60).
+        - Close any open window with its red X first.
+        - Harvest: tap ONE field with ripe ${st.crop}. Swipe starting ON the sickle over every ripe field.
+        - Plant: tap ONE empty field. Swipe starting ON the ${st.crop} seed over every empty field.
+        - Set goal_done true when everything is growing.
 
-        GOAL: SELL (roadside shop)
-        - The roadside shop is the wooden market stall with crates beside the road at the front of the farm. If it isn't visible, zoom_out or swipe the grass to find it, then tap the stall to open it.
-        - In the shop: a crate showing coins is SOLD - tap it to collect the coins (free). An empty crate - tap it to open the sale screen.
-        - In the sale screen: pick ${st.crop} from the item list (switch to the silo/crops tab if needed). Set the quantity with + / - (up to the maximum for the crate) but leave at least ${st.keepInSilo} ${st.crop} in storage; the screen shows how many you have. Then tap the PRICE "-" button until the price shows ${st.sellPrice} (use one tap action with "repeat"; the price cannot go below the minimum). Leave "Advertise" unchecked. Then tap "Put on sale".
-        - Repeat for further empty crates.
-        - Before setting goal_done, close every open window (Edit Sale, sale screen) AND the shop itself with their red X, until the plain farm is visible again. Only then set goal_done true.
-        - Set goal_done true (after closing everything) when: no empty crates remain, or you have ${st.keepInSilo} or fewer ${st.crop}, or the sale screen offers no ${st.crop}.
+        GOAL: SELL
+        - Open the roadside shop. Tap sold crates to collect coins. Tap empty crates.
+        - Pick ${st.crop}, leave at least ${st.keepInSilo}, set price to ${st.sellPrice}, tap "Put on sale".
+        - Close everything and set goal_done true.
 
         Always:
-        - NEVER spend diamonds, buy anything, open the paid shop, watch ads, use "speed up", buy crates/slots, or confirm any purchase. If a dialog asks for diamonds or real money, close it.
-        - Pop-ups (level up, rewards, news, offers, visitors): close them with X, OK, Continue or Collect.
-        - Ignore the small green "FarmBot" box at the bottom-left; it is the bot's own control.
-        - A menu only appears after a tap, so when the next step depends on what opens, return just that tap; you get a new screenshot next turn.
-        - Swipe points go in order: the start point first (sickle or seed), then each field centre in a sensible path, row by row. At most 40 points.
-        - If the screen is not Hay Day, or is loading, return no actions and next_check_seconds 10.
-        - After actions, next_check_seconds should be 2.
-        - ripe_fields, empty_fields, growing_count and fields_hidden are only needed for SURVEY; use [] / 0 / false otherwise.
-
-        Reply with ONLY this JSON, no other text:
-        {"screen":"farm|sickle_menu|seed_menu|shop|sale_screen|popup|loading|not_hayday|unknown","actions":[{"type":"tap","x":0,"y":0,"repeat":1},{"type":"swipe","points":[[0,0],[0,0]]},{"type":"zoom_out"}],"goal_done":false,"ripe_fields":[[0,0]],"empty_fields":[[0,0]],"growing_count":0,"fields_hidden":false,"next_check_seconds":0,"note":"one short sentence: what you see and what you did"}
+        - NEVER spend diamonds, buy anything, or confirm purchases.
+        - Pop-ups: close them with X, OK, Continue or Collect.
+        - Reply with ONLY this JSON:
+        {"screen":"farm|sickle_menu|seed_menu|shop|sale_screen|popup|loading|not_hayday|unknown","actions":[{"type":"tap","x":0,"y":0,"repeat":1},{"type":"swipe","points":[[0,0],[0,0]]},{"type":"zoom_out"}],"goal_done":false,"ripe_fields":[[0,0]],"empty_fields":[[0,0]],"growing_count":0,"fields_hidden":false,"next_check_seconds":0,"note":"one short sentence"}
     """.trimIndent()
 }
