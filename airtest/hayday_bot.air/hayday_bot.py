@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.32"
+VERSION = "5.33"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1241,7 +1241,34 @@ def view_ok(scr):
         return False
     if puppet_pos(scr):
         return True
-    return bool(scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or scr.find("seed_corn", 0.70))
+    return bool(scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or seed_menu_open(scr))
+
+
+def seed_badge(scr, h):
+    """True when the wheat icon `h` carries the seed menu's own count label (cream box with dark
+    digits, just left of the icon). Every farm shows it, whatever other crops are in the menu."""
+    k = scr.s
+    cx, cy = int(h[0]), int(h[1])
+    x1, x2, y1, y2 = cx - int(82 * k), cx - int(28 * k), cy - int(27 * k), cy + int(5 * k)
+    if x1 < 0 or y1 < 0 or x2 > scr.w or y2 > scr.h:
+        return False
+    p = scr.img[y1:y2, x1:x2].astype(np.int16)
+    b, g, r = p[..., 0], p[..., 1], p[..., 2]
+    cream = ((r > 225) & (g > 215) & (b > 175) & (r - b < 70)).mean()
+    dark = ((r < 110) & (g < 100) & (b < 100)).mean()
+    return cream >= 0.50 and dark >= 0.03
+
+
+def seed_menu_open(scr, thr=0.66):
+    """The seed menu is on screen: returns the wheat icon, else None. It is known by the wheat icon
+    with its count label - not by any other crop, because which crops a farm has (and how they
+    look: owned, locked, with a hint arrow over them) differs from farm to farm."""
+    for h in scr.find_all("seed_wheat", thr):
+        if seed_badge(scr, h):
+            return h
+    if scr.find("seed_corn", 0.70):
+        return scr.find("seed_wheat", thr)
+    return None
 
 
 def recenter():
@@ -1632,7 +1659,7 @@ def sweep(scr):
         # The exact field outline is known (taken on bare soil, kept on disk). It is not measured
         # again from every picture - drifting fog and tall wheat made those measurements wrong.
         a = LAYOUT["anchor"]
-        menu = scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or scr.find("seed_corn", 0.70)
+        menu = scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or seed_menu_open(scr)
         if not LAYOUT.get("path"):
             learn_layout(scr, LAYOUT["acc"], a)
         if not LAYOUT.get("path"):
@@ -1653,7 +1680,7 @@ def sweep(scr):
     # fake field area - that is what sent the sweep out towards the truck.
     votes, nv, a = LAYOUT.get("votes"), LAYOUT.get("nv", 0), LAYOUT.get("anchor")
     acc = LAYOUT.get("acc")
-    menu = scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or scr.find("seed_corn", 0.70)
+    menu = scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or seed_menu_open(scr)
     if votes is None or a is None or votes.shape != fm.shape:
         votes, nv, a = fm.astype(np.float32), 1.0, pup
         LAYOUT["d0"] = shop_dist(scr, pup)
@@ -1827,7 +1854,7 @@ def lock_outline(scr, p0):
     pup = puppet_pos(scr)
     if pup is None or p0 is None:
         return None
-    if (scr.find("seed_corn", 0.70) or scr.find("seed_wheat", 0.66) or scr.find("sickle2", 0.75)
+    if (seed_menu_open(scr) or scr.find("seed_wheat", 0.66) or scr.find("sickle2", 0.75)
             or scr.find("sickle", 0.75)):
         # a tool menu left open is lying over the field in this picture: the plots under it do not
         # look like soil, so the outline would be taken without them and those plots were then
@@ -1873,6 +1900,26 @@ def lock_outline(scr, p0):
     if hull <= 0 or area / hull < 0.80:
         return None                                  # ragged shape - not a clean picture of the field
     d_now = shop_dist(scr, pup)
+    if LAYOUT.get("locked") and LAYOUT.get("lock_area") and LAYOUT.get("acc") is not None:
+        # Does the kept outline still belong to THIS farm? After a change of farm (or a field that
+        # was rebuilt) the bare field in front of us has another shape: then forget the old outline.
+        a0 = LAYOUT["anchor"]
+        z = (d_now / LAYOUT["d0"]) if (d_now and LAYOUT.get("d0")) else 1.0
+        if 0.7 < z < 1.4:
+            M = np.float32([[1 / z, 0, a0[0] - pup[0] / z], [0, 1 / z, a0[1] - pup[1] / z]])
+            cur = cv2.warpAffine(blk, M, (blk.shape[1], blk.shape[0]))
+            both = float((cur | LAYOUT["acc"]).sum())
+            iou = float((cur & LAYOUT["acc"]).sum()) / both if both else 0.0
+            if iou < 0.65:
+                LAYOUT["misfit"] = LAYOUT.get("misfit", 0) + 1
+                if iou < 0.50 or LAYOUT["misfit"] >= 2:
+                    log("kept field outline does not fit this farm (only %d%% the same) - taking a new one" % (iou * 100))
+                    for k in ("locked", "acc", "acc0", "lock_area", "lock_area0", "path", "sig", "votes", "good"):
+                        LAYOUT.pop(k, None)
+                    LAYOUT["misfit"] = 0
+                    state.pop("lock", None)
+            else:
+                LAYOUT["misfit"] = 0
     if LAYOUT.get("locked") and LAYOUT.get("lock_area") and LAYOUT.get("acc") is not None:
         # An outline is already kept. Fog drifting over the farm hides parts of the field in some
         # pictures, so every bare-soil picture is ADDED to the kept outline: what one picture
@@ -2323,9 +2370,9 @@ def probe(scr, path, want=None):
                     break
             if sk:
                 break
-        if sk or (s2.find("seed_corn", 0.70) and s2.find("seed_wheat", 0.66)):
+        if sk or seed_menu_open(s2):
             break
-    if not sk and s2.find("seed_corn", 0.70) and not s2.find("seed_wheat", 0.66):
+    if not sk and s2.find("seed_corn", 0.70) and not seed_menu_open(s2):
         sleep(0.3)                                  # menu still sliding open - look once more
         s2 = shot()
     if sk and (ripe_here > 0.25 or sk[2] >= 0.80):
@@ -2338,7 +2385,7 @@ def probe(scr, path, want=None):
         if abs(h[0] - p0[0]) < reach and abs(h[1] - p0[1]) < reach:
             seed = h
             break
-    menu = seed is not None and (s2.find("seed_corn", 0.70) is not None)    # the real seed menu shows corn too
+    menu = seed is not None and (seed_badge(s2, seed) or s2.find("seed_corn", 0.70) is not None)   # its count label (or corn) = the real seed menu
     if seed and menu and ripe_here < 0.25:       # wheat AND corn icons = the real seed menu (a timer bubble has neither)
         danger = any(x1 <= seed[0] <= x2 and y1 <= seed[1] <= y2 for x1, y1, x2, y2, n in s2.danger_boxes())
         if not danger:
@@ -3099,7 +3146,7 @@ def main():
             path = sweep(scr)
             if not path:
                 menu_open = (scr.find("sickle2", 0.80) or scr.find("sickle", 0.80)
-                             or (scr.find("seed_wheat", 0.66) and scr.find("seed_corn", 0.70)))
+                             or seed_menu_open(scr))
                 if menu_open and LAYOUT.get("good"):
                     # an open sickle/seed menu hides the puppet: take the last good sweep and move it
                     # by as much as the camera has moved since then
