@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.35"
+VERSION = "5.36"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1033,6 +1033,41 @@ def visitor_round(scr):
     return did
 
 
+def red_x(scr):
+    """Close button of ANY window - a red X on a yellow disc - found by its colours and shape, not by
+    a stored picture, so it also works for event windows whose X is bigger or sits elsewhere.
+    Returns (x, y) of its centre or None."""
+    img, k = scr.img, scr.s
+    b, g, r = [img[..., i].astype(np.int16) for i in range(3)]
+    red = ((r > 185) & (g < 95) & (b < 95)).astype(np.uint8)
+    yel = ((r > 225) & (g > 160) & (g < 235) & (b < 110)).astype(np.uint8)
+    n, lab, st, _c = cv2.connectedComponentsWithStats(red, 8)
+    best = None
+    for i in range(1, n):
+        x, y, w, h, a = [int(v) for v in st[i]]
+        if not (22 * k <= w <= 64 * k and 22 * k <= h <= 64 * k and 0.75 < w / float(h) < 1.35):
+            continue
+        if not (0.30 < a / float(w * h) < 0.72):          # an X fills about half of its box
+            continue
+        m = (lab[y:y + h, x:x + w] == i)
+        cy, cx = h // 2, w // 2
+        q = max(2, int(min(w, h) * 0.14))
+        centre = m[cy - q:cy + q, cx - q:cx + q].mean()
+        edges = np.mean([m[0:2 * q, cx - q:cx + q].mean(), m[h - 2 * q:h, cx - q:cx + q].mean(),
+                         m[cy - q:cy + q, 0:2 * q].mean(), m[cy - q:cy + q, w - 2 * q:w].mean()])
+        corners = np.mean([m[0:2 * q, 0:2 * q].mean(), m[0:2 * q, w - 2 * q:].mean(),
+                           m[h - 2 * q:, 0:2 * q].mean(), m[h - 2 * q:, w - 2 * q:].mean()])
+        if centre < 0.9 or edges > 0.28 or corners < 0.36:
+            continue                                      # not X-shaped
+        p = int(max(w, h) * 0.2)
+        y1, y2, x1, x2 = max(0, y - p), min(scr.h, y + h + p), max(0, x - p), min(scr.w, x + w + p)
+        if yel[y1:y2, x1:x2].sum() / float((y2 - y1) * (x2 - x1) - a) < 0.45:
+            continue                                      # no yellow disc around it
+        if best is None or a > best[2]:
+            best = (x + w / 2.0, y + h / 2.0, a)
+    return (best[0], best[1]) if best else None
+
+
 def close_popups(scr=None):
     """Close any window with a red X (Silo Full, event boards, barn...)."""
     for _ in range(4):
@@ -1059,7 +1094,7 @@ def close_popups(scr=None):
             sleep(1.5)
             scr = None
             continue
-        x = scr.find("close_x", 0.78) or scr.find("shop_close", 0.78)
+        x = scr.find("close_x", 0.78) or scr.find("shop_close", 0.78) or red_x(scr)
         if not x:
             return False if _ == 0 else True
         safe_touch(x[0], x[1], scr, "close")
@@ -1327,6 +1362,11 @@ def zoom_out(force=False):
     scr = shot()
     if view_ok(scr) and not force:
         return fit_view(scr)
+    if not view_ok(scr) and close_popups(scr):       # a window (event advert...) hides the farm: close it first
+        sleep(0.5)
+        scr = shot()
+        if view_ok(scr) and not force:
+            return fit_view(scr)
     for i in range(5):
         if not hayday_in_front():
             return shot()
