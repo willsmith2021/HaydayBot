@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.36"
+VERSION = "5.37"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1952,6 +1952,13 @@ def lock_outline(scr, p0):
                 cur = cv2.warpAffine(blk, M, (blk.shape[1], blk.shape[0]))
                 both = float((cur | LAYOUT["acc"]).sum())
                 iou = float((cur & LAYOUT["acc"]).sum()) / both if both else 0.0
+                # plots were added to the field: bare soil well outside the kept outline. The kept
+                # outline may only be completed by half a plot, so a bigger field needs a new one.
+                kd0 = max(9, int(61 * scr.s)) | 1
+                ref = LAYOUT.get("acc0") if LAYOUT.get("acc0") is not None else LAYOUT["acc"]
+                extra = float((cur & (1 - cv2.dilate(ref, np.ones((kd0, kd0), np.uint8)))).sum())
+                if iou >= 0.65 and extra > 450 * scr.s * scr.s:
+                    iou = 0.6
             if iou < 0.65:
                 LAYOUT["misfit"] = LAYOUT.get("misfit", 0) + 1
                 if (0 < iou < 0.50) or LAYOUT["misfit"] >= 2:
@@ -2336,14 +2343,21 @@ def probe_point(scr, path, want=None):
     p0 = min(pts, key=lambda p: (p[0] - pup[0]) ** 2 + (p[1] - pup[1]) ** 2)
     if want is not None:
         return p0
-    cx = sum(q[0] for q in path) / float(len(path))
-    cy = sum(q[1] for q in path) / float(len(path))
-    dx, dy = cx - p0[0], cy - p0[1]
-    n = (dx * dx + dy * dy) ** 0.5
-    if n < 1:
-        return p0
-    step_in = (8 + 12 * min(3, int(PROBE_ALT.get("n", 0)))) * scr.s
-    return (p0[0] + dx / n * step_in, p0[1] + dy / n * step_in)
+    # "inwards" = into the field AS SEEN in this picture (not along the stored sweep: a sweep that
+    # also runs over a bit of road pulled the tap onto the road, and then no menu ever opened).
+    # Of all points close to p0 take the one lying deepest inside the field - about the middle of
+    # the first plot; one step further in after every miss.
+    reach = int((20 + 12 * min(3, int(PROBE_ALT.get("n", 0)))) * scr.s)
+    dt = cv2.distanceTransform(fm, cv2.DIST_L2, 3)
+    x0, y0 = int(p0[0]), int(p0[1])
+    x1, y1 = max(0, x0 - reach), max(0, y0 - reach)
+    win = dt[y1:min(scr.h, y0 + reach + 1), x1:min(scr.w, x0 + reach + 1)].copy()
+    yy, xx = np.mgrid[0:win.shape[0], 0:win.shape[1]]
+    win[(xx + x1 - x0) ** 2 + (yy + y1 - y0) ** 2 > reach * reach] = 0
+    if win.size and win.max() >= 4 * scr.s:
+        iy, ix = np.unravel_index(int(np.argmax(win)), win.shape)
+        return (float(x1 + ix), float(y1 + iy))
+    return p0
 
 
 def find_seed(s2, c):
