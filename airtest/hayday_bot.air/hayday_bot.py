@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.34"
+VERSION = "5.35"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1780,7 +1780,7 @@ def cam_move(img_a, img_b):
         if a.shape != b.shape:
             return None
         h, w = a.shape
-        ps, sr = 32, 40
+        ps, sr = 32, 64
         src, dst = [], []
         for cy in range(ps // 2 + 4, h - ps // 2 - 4, 22):
             for cx in range(ps // 2 + 4, w - ps // 2 - 4, 26):
@@ -2413,6 +2413,17 @@ def after_menu(scr, path):
     if LAYOUT.pop("pre_shifted", False):
         return path                                  # already placed for the current picture
     now = shot()
+    # The camera does not jump, it SLIDES for a moment after the menu appears. Measured too early
+    # the sweep is moved by only part of the way and a whole row of plots is left standing
+    # (seen on a farm whose field lies near the screen edge). So wait until two pictures in a
+    # row show no more movement, then measure.
+    for _ in range(6):
+        sleep(0.12)
+        nxt = shot()
+        m2 = cam_move(now.img, nxt.img)
+        now = nxt
+        if m2 is not None and move_size(m2, scr.w, scr.h) < 2:
+            break
     M = cam_move(scr.img, now.img)
     if M is None:
         problem("camera movement unknown", "after opening the tool menu", now)
