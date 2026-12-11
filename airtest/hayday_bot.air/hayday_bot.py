@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.33"
+VERSION = "5.34"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1905,14 +1905,16 @@ def lock_outline(scr, p0):
         # was rebuilt) the bare field in front of us has another shape: then forget the old outline.
         a0 = LAYOUT["anchor"]
         z = (d_now / LAYOUT["d0"]) if (d_now and LAYOUT.get("d0")) else 1.0
-        if 0.7 < z < 1.4:
-            M = np.float32([[1 / z, 0, a0[0] - pup[0] / z], [0, 1 / z, a0[1] - pup[1] / z]])
-            cur = cv2.warpAffine(blk, M, (blk.shape[1], blk.shape[0]))
-            both = float((cur | LAYOUT["acc"]).sum())
-            iou = float((cur & LAYOUT["acc"]).sum()) / both if both else 0.0
+        if True:
+            iou = 0.0                                # zoom far off = the shop stands elsewhere = another farm
+            if 0.7 < z < 1.4:
+                M = np.float32([[1 / z, 0, a0[0] - pup[0] / z], [0, 1 / z, a0[1] - pup[1] / z]])
+                cur = cv2.warpAffine(blk, M, (blk.shape[1], blk.shape[0]))
+                both = float((cur | LAYOUT["acc"]).sum())
+                iou = float((cur & LAYOUT["acc"]).sum()) / both if both else 0.0
             if iou < 0.65:
                 LAYOUT["misfit"] = LAYOUT.get("misfit", 0) + 1
-                if iou < 0.50 or LAYOUT["misfit"] >= 2:
+                if (0 < iou < 0.50) or LAYOUT["misfit"] >= 2:
                     log("kept field outline does not fit this farm (only %d%% the same) - taking a new one" % (iou * 100))
                     for k in ("locked", "acc", "acc0", "lock_area", "lock_area0", "path", "sig", "votes", "good"):
                         LAYOUT.pop(k, None)
