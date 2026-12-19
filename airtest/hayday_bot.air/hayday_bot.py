@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.39"
+VERSION = "5.40"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -2387,6 +2387,11 @@ def probe_point(scr, path, want=None):
     if want == "ripe":
         rm = scr.ripe_mask()
         pts = [p for p in pts if near(rm, p, int(8 * scr.s)) > 0.6]
+        # ripe wheat stands taller than its plot and hangs over the plot behind it: a tap in the
+        # upper part of the yellow lands on that other plot. Tap where the yellow reaches well
+        # above the point - that is the ground of the ripe plot itself.
+        low = [p for p in pts if near(rm, (p[0], p[1] - 14 * scr.s), int(4 * scr.s)) > 0.6]
+        pts = low or pts
     elif want == "empty":
         sm = scr.soil_mask()
         busy = scr.ripe_mask() | growing_mask(scr)
@@ -2501,7 +2506,10 @@ def probe(scr, path, want=None):
             seed = h
             break
     menu = seed is not None and (seed_badge(s2, seed) or s2.find("seed_corn", 0.70) is not None)   # its count label (or corn) = the real seed menu
-    if seed and menu and ripe_here < 0.25:       # wheat AND corn icons = the real seed menu (a timer bubble has neither)
+    # The seed menu with its count label only ever opens on an EMPTY plot - so it is trusted even
+    # when ripe wheat stands right next to that plot (a half-cut field used to be refused here:
+    # the menu was open, the bot said "field says ripe", sowed nothing and stood still).
+    if seed and menu and (ripe_here < 0.25 or seed_badge(s2, seed)):
         danger = any(x1 <= seed[0] <= x2 and y1 <= seed[1] <= y2 for x1, y1, x2, y2, n in s2.danger_boxes())
         if not danger:
             return "seed", (seed[0], seed[1]), p0
