@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.45"
+VERSION = "5.46"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -2976,7 +2976,7 @@ def sell(scr):
             log("collected %d sold crates" % got)
             step("coins", crates=got)
             progress()
-            sleep(0.5)
+            sleep(0.9)                        # the collected crates turn into free slots
             s = shot()
             if not s.find("shop_close", 0.75):
                 close_popups(s)
@@ -2991,6 +2991,16 @@ def sell(scr):
             cs = s.find("create_sale", 0.65)
             if not cs:
                 break
+            if len(s.find_all("create_sale", 0.65)) >= 2:
+                # more free slots have appeared (collected crates turn free a moment later): fast again
+                more, s = fast_fill(s)
+                if more:
+                    listed += more
+                    sold_any = True
+                    continue
+                cs = s.find("create_sale", 0.65)
+                if not cs:
+                    break
             if not list_one(cs, s):
                 break
             listed += 1
