@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.38"
+VERSION = "5.39"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -314,12 +314,34 @@ LOG_FILE = os.path.join(PARENT, "bot_log.txt")
 SHOT_DIR = os.path.join(PARENT, "log_shots")
 
 
+# The log the user reads keeps what was DONE (cut, sown, sold, baked, visitors) and every PROBLEM.
+# Lines starting with these words are routine steps and go to debug/detail.log only.
+QUIET_LOG = ("starting in", "zooming out", "centering shop", "shop seen but puppet", "field grid learned",
+             "silo has", "advert not available", "screen still busy", "screen settled", "camera moved up to",
+             "farm found after panning", "touch engine ready", "wheat count read as", "fast screenshot failed",
+             "exact field outline loaded", "Hay Day is back", "opening Hay Day", "waiting - ", "probe: ",
+             "wheat is ripe in")
+
+
 def log(*a):
     try:
         HEART["t"] = time.time()
     except NameError:
         pass
     line = " ".join([time.strftime("%H:%M:%S"), "[HayDay v%s]" % VERSION] + [str(x) for x in a])
+    msg = line.split("] ", 1)[-1]
+    if msg.startswith(QUIET_LOG):
+        # routine chatter: kept out of the log the user reads, written to debug/detail.log for fault finding
+        try:
+            p = os.path.join(DBG_DIR, "detail.log")
+            os.makedirs(DBG_DIR, exist_ok=True)
+            if os.path.exists(p) and os.path.getsize(p) > 1500000:
+                os.replace(p, p + ".old")
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+        return
     try:
         print(line, flush=True)
     except Exception:
