@@ -11,9 +11,9 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.47"
+VERSION = "5.48"
 
-import os, sys, time, json, random, faulthandler
+import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
     _con = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bot_console.txt"),
                 "w", buffering=1, encoding="utf-8", errors="replace")
@@ -973,6 +973,7 @@ def visitor_people(scr):
         x2, y2 = x1 + bg8.shape[1], y1 + bg8.shape[0]
         if x1 < 0 or y1 < 0 or x2 > scr.w or y2 > scr.h:
             return []
+    VIS["org"] = (x1, y1)                # the patch is lined up on the house: spots in it stay the same
     bg = bg8.astype(int)
     pt = scr.img[y1:y2, x1:x2].astype(int)
     m = (np.abs(pt - bg).max(axis=2) > 55).astype(np.uint8)
@@ -1021,6 +1022,33 @@ def visitor_people(scr):
     return [(px, py) for a, px, py in out[:4]]
 
 
+def vis_fixed(p):
+    """A place in the visitors' patch (measured from the house) where a tap has opened another
+    window before - the house, the truck, a decoration. Returns its record or None."""
+    o = VIS.get("org")
+    if not o:
+        return None
+    rx, ry = p[0] - o[0], p[1] - o[1]
+    for rec in state.get("vis_bad", []):
+        if abs(rec[0] - rx) <= 12 and abs(rec[1] - ry) <= 12:
+            return rec
+    return None
+
+
+def vis_wrong(p):
+    """Remember a tap that opened another window. From the second time on the place is left alone."""
+    o = VIS.get("org")
+    if not o:
+        return
+    rec = vis_fixed(p)
+    if rec:
+        rec[2] += 1
+    else:
+        state.setdefault("vis_bad", []).append([int(p[0] - o[0]), int(p[1] - o[1]), 1])
+        state["vis_bad"] = state["vis_bad"][-40:]
+    save_state()
+
+
 def visitor_round(scr):
     """Go to the waiting visitors (speech bubble above the head), open each order and answer it."""
     now = time.time()
@@ -1036,6 +1064,7 @@ def visitor_round(scr):
         skip = VIS["hold"] + VIS["bad"]
         cand = visitor_people(s)         # only figures standing on the visitors' ground
         bs = [p for p in cand if all(abs(p[0] - q[0]) > 20 * k or abs(p[1] - q[1]) > 20 * k for q in skip)]
+        bs = [p for p in bs if not ((vis_fixed(p) or [0, 0, 0])[2] >= 2)]     # not a visitor: a building stands there
         if not bs:
             break
         p = bs[0]
@@ -1060,6 +1089,7 @@ def visitor_round(scr):
             if s2.find("close_x", 0.78) or s2.find("shop_close", 0.78):
                 log("a window opened instead of a visitor - closing it with the X")
                 problem("visitor tap opened another window", "tap at %d,%d" % (p[0], p[1]), s2)
+                vis_wrong(p)
             close_popups(s2)                                 # any window with a red X gets closed
             s = shot()
             if s.find("bakery_title", 0.72):
@@ -3222,6 +3252,9 @@ def list_one(cs, s):
     return True
 
 
+AD_EVERY = 300        # seconds between two free adverts in the game
+
+
 def advertise_existing():
     """If no crate is advertised, open a wheat crate and use the free advert.
     Only taps: the crate, the newspaper toggle, the orange 'Create advertisement'
@@ -3231,6 +3264,8 @@ def advertise_existing():
         return False
     if s.find("ad_paper", 0.85):
         return False                              # already advertised
+    if time.time() < state.get("ad_free_at", 0):
+        return False                              # the free advert is not back yet: no crate is opened to look
     cands = [(h[0], h[1] + 5 * s.s, "bread") for h in s.find_all("crate_bread", 0.80)[:1]]
     cands += [(h[0], h[1] + 15 * s.s, "wheat") for h in s.find_all("crate_wheat", 0.60)[:1]]
     if not cands:
@@ -3253,6 +3288,8 @@ def advertise_existing():
     ok = False
     if advert_on_cooldown(s):
         log("advert not available right now (cooldown) - not touching the diamond option")
+        state["ad_free_at"] = time.time() + 60    # look again in a minute, not on every shop visit
+        save_state()
         x = s.find("close_x", 0.75)
         if x:
             safe_touch(x[0], x[1], s, "close edit sale")
@@ -3277,8 +3314,12 @@ def advertise_existing():
         ok = True
         log("advert placed on a %s crate" % what)
         step("advert")
+        state["ad_free_at"] = time.time() + AD_EVERY      # the game gives the next free advert after this
+        save_state()
     else:
         log("advert not available right now (cooldown)")
+        state["ad_free_at"] = time.time() + 60
+        save_state()
     s = shot()
     if s.find("edit_title", 0.75):               # popup still open -> close with X only
         x = s.find("close_x", 0.75)
@@ -3524,6 +3565,11 @@ def main():
                                 step("retry_ok", what="harvest")
                             break
                         problem("harvest incomplete", "%d%% of the field still ripe (try %d)" % (left * 100, attempt + 1), s3)
+                        try:
+                            shutil.copyfile(os.path.join(DBG_DIR, "last_drag.jpg"),
+                                            os.path.join(DBG_DIR, time.strftime("%H%M%S") + "_harvest_drag.jpg"))
+                        except Exception:
+                            pass
                         k2, tool2, _p = probe(s3, pth, want="ripe")
                         if k2 != "sickle":
                             close_popups()
