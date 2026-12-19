@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.53"
+VERSION = "5.54"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -872,50 +872,59 @@ def visitor_dialog(scr, v):
     if hit and abs(hit[0] - (cx + 117 * k)) > 40 * k:
         item = None                      # not alone in the middle: the order has more than one product
     dbg(scr, "v_dialog")
-    if item is None:
-        log("visitor wants something else than wheat/bread - 'No, sorry'")
+    # "have / need" under the product: our own count is white when it is enough, red when it is not.
+    # Read both numbers (white digits only): a red or unreadable count means "not enough".
+    yy1, yy2 = int(cy - 244 * k), int(cy - 200 * k)
+    have = read_number(scr.img[max(0, yy1):yy2, int(cx + 100 * k):int(cx + 158 * k)], dark=True)
+    need = read_number(scr.img[max(0, yy1):yy2, int(cx + 168 * k):int(cx + 225 * k)], dark=True)
+    enough = have is not None and need is not None and have >= need
+
+    def answer_no(why):
+        log(why + " - 'No, sorry'")
         dbg(scr, "v_sent")
         if safe_touch(cx + 237 * k, cy, scr, "visitor no"):
             sleep(1.2)
             step("visitor_sent")
         return "sent"
-    # "have / need": our own count stands in orange-red when it is not enough
-    x1, y1, x2, y2 = [int(t) for t in (cx + 92 * k, cy - 240 * k, cx + 153 * k, cy - 203 * k)]
-    pt = scr.img[max(0, y1):y2, max(0, x1):x2].reshape(-1, 3).astype(int)
-    red = int(((pt[:, 2] > 225) & (pt[:, 1] > 80) & (pt[:, 1] < 125) & (pt[:, 0] > 35) & (pt[:, 0] < 85)).sum()) if pt.size else 0
-    have = need = None
-    if red <= 40 * k * k:
-        yy1, yy2 = int(cy - 244 * k), int(cy - 200 * k)
-        have = read_number(scr.img[max(0, yy1):yy2, int(cx + 100 * k):int(cx + 158 * k)])
-        need = read_number(scr.img[max(0, yy1):yy2, int(cx + 168 * k):int(cx + 225 * k)])
-    if item == "wheat" and red <= 40 * k * k and (have is None or need is None or have - need < KEEP_IN_SILO):
-        # the owner's rule: after giving, the keep-limit of wheat must still be in the silo
+
+    def answer_yes(what):
+        log("visitor wants %s %s and we have %s - 'Yes, here you go'" % (need, what, have))
+        if safe_touch(cx + 120 * k, cy + 68 * k, scr, "visitor yes"):
+            sleep(1.5)
+            progress()
+            if what == "wheat":
+                VIS["wheat_wait"] = 0
+            step("visitor_gave", item=what)
+            return "gave"
+        return "hold"
+
+    def answer_wait(what):
+        TOUCH.tap(int(cx), int(cy))
+        sleep(1.0)
+        if what == "wheat":
+            VIS["wheat_wait"] = time.time() + 900
+            VIS["wheat_need"] = need or 20
+        step("visitor_hold", item=what)
+        return "hold"
+
+    if item is None:
+        # any other product: served at once when the stock is there, otherwise sent away
+        if enough:
+            return answer_yes("of another product")
+        return answer_no("visitor wants something else than wheat/bread and it is not in stock")
+    cap = state.get("silo_cap" if item == "wheat" else "barn_cap")
+    keep = KEEP_IN_SILO if item == "wheat" else 0
+    if need is not None and cap and need + keep > cap:
+        # more than the store can ever hold: waiting would never end
+        return answer_no("visitor wants %d %s, the %s only holds %d" % (need, item, "silo" if item == "wheat" else "barn", cap))
+    if enough and have - need >= keep:
+        return answer_yes(item)
+    if item == "wheat" and enough:
         log("visitor wants %s wheat, silo has %s - giving would leave less than %d: 'Wait a moment'"
             % (need, have, KEEP_IN_SILO))
-        TOUCH.tap(int(cx), int(cy))
-        sleep(1.0)
-        VIS["wheat_wait"] = time.time() + 900
-        VIS["wheat_need"] = need or 20
-        step("visitor_hold", item=item)
-        return "hold"
-    if red > 40 * k * k:
-        log("visitor wants %s but there is not enough yet - 'Wait a moment'" % item)
-        TOUCH.tap(int(cx), int(cy))
-        sleep(1.0)
-        if item == "wheat":
-            VIS["wheat_wait"] = time.time() + 900
-            VIS["wheat_need"] = 20
-        step("visitor_hold", item=item)
-        return "hold"
-    log("visitor wants %s and we have it - 'Yes, here you go'" % item)
-    if safe_touch(cx + 120 * k, cy + 68 * k, scr, "visitor yes"):
-        sleep(1.5)
-        progress()
-        if item == "wheat":
-            VIS["wheat_wait"] = 0
-        step("visitor_gave", item=item)
-        return "gave"
-    return "hold"
+    else:
+        log("visitor wants %s %s but there is not enough yet - 'Wait a moment'" % (need if need is not None else "some", item))
+    return answer_wait(item)
 
 
 def visitor_bubbles(scr):
@@ -2892,13 +2901,51 @@ def sale_view(s):
     """Which list the New Sale window shows: 'silo', 'barn' or None (window not open).
     The two titles look alike ("Silo Storage" / "Barn Storage"), so the better match decides -
     a fixed threshold once mistook the barn for the silo."""
-    a = s.find_all("sale_title", 0.50)
-    b = s.find_all("barn_title", 0.50)
-    a = a[0][2] if a else 0.0
-    b = b[0][2] if b else 0.0
+    ha = s.find_all("sale_title", 0.50)
+    hb = s.find_all("barn_title", 0.50)
+    a = ha[0][2] if ha else 0.0
+    b = hb[0][2] if hb else 0.0
     if max(a, b) < 0.70:
         return None
-    return "silo" if a > b else "barn"
+    view = "silo" if a > b else "barn"
+    if abs(a - b) >= 0.08:                     # only when the title is read without doubt
+        note_capacity(s, view, ha[0] if view == "silo" else hb[0])
+    return view
+
+
+_cap_seen = {}
+
+
+def note_capacity(s, view, title):
+    """Remember how much the silo / barn can hold: the number behind the slash in the window
+    title ("Silo Storage: 90/175"). A visitor asking for more than that can never be served."""
+    if time.time() - _cap_seen.get(view, 0) < 120:
+        return
+    try:
+        x1, y1, x2, y2 = [int(v) for v in title[3]]
+        k = s.s
+        crop = s.img[max(0, y1 - int(6 * k)):y2 + int(6 * k), x2:x2 + int(120 * k)]
+        b_, g_, r_ = [crop[:, :, i].astype(np.int16) for i in range(3)]
+        wh = ((r_ > 215) & (g_ > 215) & (b_ > 205)).astype(np.uint8)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(wh, 4)
+        hs = crop.shape[0]
+        comps = sorted((int(st[i][0]), int(st[i][2]), int(st[i][3]), int(st[i][4])) for i in range(1, n)
+                       if st[i][3] >= hs * 0.3 and st[i][4] >= 12)
+        slash = [c for c in comps if c[3] < 0.35 * c[1] * c[2] and c[2] > hs * 0.4]   # thin stroke: fills little of its box
+        if len(slash) != 1:
+            return
+        xa, xb = slash[0][0] + slash[0][1] + 1, comps[-1][0] + comps[-1][1]
+        if xb - xa < 4:
+            return
+        sub = cv2.copyMakeBorder(crop[:, max(0, xa - 3):xb + 3], 3, 3, 3, 3, cv2.BORDER_CONSTANT, value=(60, 90, 140))
+        cap = read_number(sub)
+        if cap and 50 <= cap <= 999:
+            _cap_seen[view] = time.time()
+            if state.get(view + "_cap") != cap:
+                state[view + "_cap"] = cap
+                save_state()
+    except Exception:
+        pass
 
 
 def to_silo_tab(s):
