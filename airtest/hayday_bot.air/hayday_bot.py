@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.42"
+VERSION = "5.43"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -794,7 +794,26 @@ def wheat_tile(s):
     """The wheat picture in the silo list of the New Sale window (only looked for on the silo list)."""
     if sale_view(s) != "silo":
         return None
-    return s.find("silo_wheat", 0.58, region=(185 * s.s, 95 * s.s, 535 * s.s, 520 * s.s))
+    # The picture match alone is not enough: with a 3-digit count lying over the wheat, CORN
+    # scored higher than wheat and its count (2) was taken for the wheat. Wheat is the only crop
+    # that is golden all over, so every candidate must also pass that colour test.
+    best = None
+    for h in s.find_all("silo_wheat", 0.50, region=(185 * s.s, 95 * s.s, 535 * s.s, 520 * s.s)):
+        g = gold_share(s, h)
+        if g >= 0.38 and (best is None or h[2] + g > best[0]):
+            best = (h[2] + g, h)
+    return best[1] if best else None
+
+
+def gold_share(s, h):
+    """Share of wheat-gold pixels in the icon at `h` (wheat ~0.4-0.5, corn ~0.16, carrot ~0.2)."""
+    k = s.s
+    cx, cy = int(h[0]), int(h[1])
+    p = s.img[max(0, cy - int(26 * k)):cy + int(22 * k), max(0, cx - int(26 * k)):cx + int(18 * k)].astype(np.int16)
+    if p.size == 0:
+        return 0.0
+    b, g, r = p[..., 0], p[..., 1], p[..., 2]
+    return float(((r > 190) & (g > 150) & (b < 120) & (r >= g)).mean())
 
 
 def sale_wheat_count(s):
