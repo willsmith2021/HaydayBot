@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.51"
+VERSION = "5.52"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -320,7 +320,7 @@ QUIET_LOG = ("starting in", "zooming out", "centering shop", "shop seen but pupp
              "silo has", "advert not available", "screen still busy", "screen settled", "camera moved up to",
              "farm found after panning", "touch engine ready", "wheat count read as", "fast screenshot failed",
              "exact field outline loaded", "Hay Day is back", "opening Hay Day", "waiting - ", "probe: ",
-             "wheat is ripe in")
+             "wheat is ripe in", "field shows fuller")
 
 
 def log(*a):
@@ -2660,6 +2660,37 @@ def after_menu(scr, path):
     return path
 
 
+def ripe_replan(path, p0):
+    """The sickle is out: look at the field once more and plan the cut again if it shows more.
+    The bot arrives the second the FIRST plot turns ripe. The plots sown a few seconds later are
+    then still in their last growing step, which shows as neither 'growing' nor 'ripe' - so the
+    sweep planned before the tap covered only part of the field and whole groups of plots were
+    left standing. A moment later, with the sickle in hand, all of it is golden and one block."""
+    try:
+        s = shot()
+        keep = {k: LAYOUT.get(k) for k in ("path", "plots", "sig", "t")}
+        ok = learn_layout(s, field_mask(s), p0)
+        new = [(int(x), int(y)) for x, y in (LAYOUT.get("path") or [])]
+        n_new = LAYOUT.get("plots", 0)
+        LAYOUT.update(keep)
+        if not ok or len(new) < 4:
+            return path
+        th = max(8, int(26 * s.s))
+        a = np.zeros((s.h, s.w), np.uint8)
+        b = np.zeros((s.h, s.w), np.uint8)
+        cv2.polylines(a, [np.array([[int(x), int(y)] for x, y in path], np.int32)], False, 1, th)
+        cv2.polylines(b, [np.array(new, np.int32)], False, 1, th)
+        cov = float((a & b).sum()) / max(1.0, float(b.sum()))
+        if cov >= 0.93:
+            return path
+        log("field shows fuller with the sickle out (the first sweep covered %d%% of it) - cut planned again" % (cov * 100))
+        if n_new > (LAYOUT.get("plots") or 0):
+            LAYOUT["plots"] = n_new
+        return [(int(p0[0]), int(p0[1]))] + new
+    except Exception:
+        return path
+
+
 def double_sweep(start, path):
     """Out and back over the whole grid in one drag, so plots missed on the way out get it on the way back."""
     c = compress(path)
@@ -3561,6 +3592,8 @@ def main():
                     problem("sweep off the field", "only %d%% of the sweep lies on field" % (LAYOUT["on_field"] * 100), scr)
                 if kind == "sickle":
                     log("probe plot is ripe - cutting the whole field grid")
+                    if p0:
+                        path = ripe_replan(path, p0)
                     t0 = time.time()
                     double_sweep(tool, path)
                     log("harvest sweep done (%.1fs)" % (time.time() - t0))
