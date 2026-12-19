@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.49"
+VERSION = "5.50"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1775,6 +1775,7 @@ def shop_dist(scr, pup):
 
 
 LIVE_FIELD = True      # read the field afresh from every picture (no stored outline) - works on any farm
+LIVE_KEEP = 600        # seconds the fullest sweep seen is kept (a field does not shrink by itself)
 
 
 def live_sweep(scr, pup):
@@ -1792,7 +1793,7 @@ def live_sweep(scr, pup):
     def moved(lv):
         dx, dy = pup[0] - lv[1][0], pup[1] - lv[1][1]
         return [(int(x + dx), int(y + dy)) for x, y in lv[0]]
-    if best and now - best[3] > 180:
+    if best and now - best[3] > LIVE_KEEP:
         best = None
     if menu:
         return moved(best) if best else None
@@ -1803,9 +1804,13 @@ def live_sweep(scr, pup):
         return moved(best) if best else None
     path = [(int(x), int(y)) for x, y in LAYOUT["path"]]
     plots = LAYOUT.get("plots", 0)
-    if best and plots < 0.88 * best[2]:
-        LAYOUT["plots"] = best[2]
-        use = moved(best)                             # part of the field is hidden in this picture
+    if best and plots < best[2]:
+        # Less field than in an earlier picture = part of it is hidden right now (drifting haze,
+        # stars, young wheat that hardly shows). Even a little less matters: a sweep planned on
+        # 90% of the field leaves the front plots standing. So the fullest sweep is always used.
+        if plots < 0.88 * best[2]:
+            LAYOUT["plots"] = best[2]
+        use = moved(best)
     else:
         if not best or plots >= best[2]:
             LAYOUT["live"] = (path, pup, plots, now, d)
