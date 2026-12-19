@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.52"
+VERSION = "5.53"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -320,7 +320,7 @@ QUIET_LOG = ("starting in", "zooming out", "centering shop", "shop seen but pupp
              "silo has", "advert not available", "screen still busy", "screen settled", "camera moved up to",
              "farm found after panning", "touch engine ready", "wheat count read as", "fast screenshot failed",
              "exact field outline loaded", "Hay Day is back", "opening Hay Day", "waiting - ", "probe: ",
-             "wheat is ripe in", "field shows fuller")
+             "wheat is ripe in", "field shows fuller", "advert: this")
 
 
 def log(*a):
@@ -3312,8 +3312,13 @@ def advertise_existing():
     papers = s.find_all("ad_paper", 0.85)
     def plain(h):
         return not any(-110 * s.s < p[0] - h[0] < -15 * s.s and 15 * s.s < p[1] - h[1] < 115 * s.s for p in papers)
-    cands = [(h[0], h[1] + 5 * s.s, "bread") for h in s.find_all("crate_bread", 0.80) if plain(h)][:1]
-    cands += [(h[0], h[1] + 15 * s.s, "wheat") for h in s.find_all("crate_wheat", 0.60) if plain(h)][:1]
+    # the crate that carried the advert last time comes last: it very likely still carries it
+    last = state.get("ad_slot")
+    def fresh(h):
+        return not (last and abs(h[0] - last[0]) < 40 * s.s and abs(h[1] - last[1]) < 40 * s.s)
+    bread = [(h[0], h[1] + 5 * s.s, "bread") for h in s.find_all("crate_bread", 0.80) if plain(h)]
+    wheat = [(h[0], h[1] + 15 * s.s, "wheat") for h in s.find_all("crate_wheat", 0.60) if plain(h)]
+    cands = sorted(bread[:1] + wheat, key=lambda c: (not fresh(c), c[2] != "bread"))[:4]
     if not cands:
         return False
     what = None
@@ -3322,15 +3327,32 @@ def advertise_existing():
         sleep(0.9)
         s = shot()
         dbg(s, "6_edit_sale")
-        if s.find("edit_title", 0.75):
+        if not s.find("edit_title", 0.75):
+            log("edit-sale popup not recognised (%s crate)" % what)
+            close_popups(s)
+            s = shot()
+            if not s.find("shop_close", 0.75):
+                return False
+            continue
+        if advert_on_cooldown(s):
             break
-        log("edit-sale popup not recognised (%s crate)" % what)
-        close_popups(s)
+        if s.find("edit_adv_off", 0.80) or s.find("create_ad_on", 0.62) or s.find("create_ad_off", 0.62):
+            break                                 # this crate can take the advert
+        # "Advertised": this crate already has it (its newspaper mark can be hidden behind the
+        # neighbour's picture in the shop corner). Close it and look at the next crate.
+        log("advert: this %s crate is advertised already - trying the next crate" % what)
+        x = s.find("close_x", 0.75)
+        if x:
+            safe_touch(x[0], x[1], s, "close edit sale")
+            sleep(0.7)
         s = shot()
         if not s.find("shop_close", 0.75):
             return False
     else:
+        state["ad_free_at"] = time.time() + 60
+        save_state()
         return False
+    slot = (float(cx_), float(cy_))
     ok = False
     if advert_on_cooldown(s):
         log("advert not available right now (cooldown) - not touching the diamond option")
@@ -3360,6 +3382,7 @@ def advertise_existing():
         ok = True
         log("advert placed on a %s crate" % what)
         step("advert")
+        state["ad_slot"] = slot
         state["ad_free_at"] = time.time() + AD_EVERY      # the game gives the next free advert after this
         save_state()
     else:
