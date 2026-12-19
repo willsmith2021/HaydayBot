@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.48"
+VERSION = "5.49"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -3262,12 +3262,15 @@ def advertise_existing():
     s = shot()
     if not s.find("shop_close", 0.75):
         return False
-    if s.find("ad_paper", 0.85):
-        return False                              # already advertised
     if time.time() < state.get("ad_free_at", 0):
         return False                              # the free advert is not back yet: no crate is opened to look
-    cands = [(h[0], h[1] + 5 * s.s, "bread") for h in s.find_all("crate_bread", 0.80)[:1]]
-    cands += [(h[0], h[1] + 15 * s.s, "wheat") for h in s.find_all("crate_wheat", 0.60)[:1]]
+    # a crate that already carries the newspaper is left alone; when the free advert is back, the
+    # next crate gets it (an old advert no longer brings buyers, and unsold crates block the shop)
+    papers = s.find_all("ad_paper", 0.85)
+    def plain(h):
+        return not any(-110 * s.s < p[0] - h[0] < -15 * s.s and 15 * s.s < p[1] - h[1] < 115 * s.s for p in papers)
+    cands = [(h[0], h[1] + 5 * s.s, "bread") for h in s.find_all("crate_bread", 0.80) if plain(h)][:1]
+    cands += [(h[0], h[1] + 15 * s.s, "wheat") for h in s.find_all("crate_wheat", 0.60) if plain(h)][:1]
     if not cands:
         return False
     what = None
