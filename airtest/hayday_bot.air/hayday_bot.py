@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.55"
+VERSION = "5.56"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -36,6 +36,8 @@ HAYDAY_PKG    = "com.supercell.hayday"
 DEBUG_SHOTS   = True     # save shop-step screenshots to ../log_shots
 PLACE_ADVERT  = True     # place the free advert after listing (never the diamond one)
 MAKE_BREAD    = True     # bake bread from spare wheat in the bakery and sell it at the highest price
+DAIRY         = False    # feed crops -> cow feed -> milk -> cream. Its places are measured on ONE farm,
+                         # so it is off unless a file "dairy.on" lies next to run_bot.bat (or DAIRY=on in settings.txt)
 BREAD_SELL_MIN = 2       # put bread in the shop once this many loaves were collected
 BREAD_MAX_CRATES = 3     # never fill more shop crates than this with bread (wheat needs the rest)
 
@@ -53,6 +55,8 @@ else:
     PARENT = os.path.dirname(HERE)
     RES = HERE
 TPL_DIR = os.path.join(RES, "tpl")
+if os.path.exists(os.path.join(PARENT, "dairy.on")):
+    DAIRY = True
 STATE_FILE = os.path.join(HERE, "state.json")
 SETTINGS_FILE = os.path.join(PARENT, "settings.txt")   # colorful UI writes this; bot reads it
 _settings_mtime = 0
@@ -70,7 +74,7 @@ def load_settings(first=False):
         return
     _settings_mtime = m
     ints = ("KEEP_IN_SILO", "SELL_QTY", "VISITOR_MIN_COINS", "DRAG_SPEED", "PROBE_EVERY", "BREAD_SELL_MIN", "BREAD_MAX_CRATES")
-    bools = ("VISITOR_DEALS", "RESTART_ON_START", "DEBUG_SHOTS", "PLACE_ADVERT", "MAKE_BREAD")
+    bools = ("VISITOR_DEALS", "RESTART_ON_START", "DEBUG_SHOTS", "PLACE_ADVERT", "MAKE_BREAD", "DAIRY")
     changed = []
     try:
         for line in open(SETTINGS_FILE, encoding="utf-8"):
@@ -3457,6 +3461,496 @@ def advertise_existing():
 
 
 # ----------------------------------------------------------------- main loop
+# ----------------------------------------------------------------- dairy: feed crops -> cow feed -> milk -> cream
+# Places are measured from the order board on the farm this was set up on (960 px units, zoomed out).
+COWS = 5                    # cows in the pasture; one feeding needs this many sacks of cow feed
+DY_AT = {"field": (-313, -56), "mill": (-216, 26), "dairy": (-71, -44), "cow": (5, -350)}
+DY_L = (-383, -50)          # left corner of the 6 feed plots (3 x 2) behind the feed mill
+DY_U, DY_V = (27.5, -13.8), (28.0, 13.8)       # one plot along the block's length / across it
+SOY_STOCK, CORN_STOCK = 12, 6          # sow the feed crops only while the silo has fewer than this
+SOY_SECONDS, CORN_SECONDS = 1200, 300
+MILK_SECONDS, FEED_SECONDS, CREAM_SECONDS = 3600, 600, 1200
+
+
+def dairy_st():
+    d = state.setdefault("dairy", {})
+    for k, v in (("next", 0), ("feed", 0), ("milk", 0), ("fed_at", 0), ("fed", -1), ("crop_at", 0),
+                 ("mill_at", 0), ("cream_at", 0), ("cream", 0), ("soy", -1), ("corn", -1), ("soy_at", 0), ("corn_at", 0)):
+        d.setdefault(k, v)
+    return d
+
+
+def dairy_due():
+    return DAIRY and time.time() >= dairy_st()["next"]
+
+
+def dy_find(s, name, thr=0.80, mask=False):
+    """Exact-size match of a dairy picture on the full screenshot: (x, y) of its middle or None."""
+    t = tpl(name, s.s)
+    if mask:                               # white letters with a black edge over any background
+        ti = t.astype(np.int16)
+        m = cv2.dilate((((ti.min(2) > 215) | (ti.max(2) < 70)).astype(np.uint8)) * 255, np.ones((3, 3), np.uint8))
+        r = cv2.matchTemplate(s.img, t, cv2.TM_CCORR_NORMED, mask=cv2.merge([m, m, m]))
+        r[~np.isfinite(r)] = 0
+        r[r > 1.01] = 0
+    else:
+        r = cv2.matchTemplate(s.img, t, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, loc = cv2.minMaxLoc(r)
+    return (loc[0] + t.shape[1] // 2, loc[1] + t.shape[0] // 2) if mx >= thr else None
+
+
+def dy_free_slots(s, small_slots):
+    """Free production slots of the open mill/dairy menu: 'Empty' is written in each free one."""
+    if dy_find(s, "dy_empty_big", 0.93, mask=True):
+        return small_slots + 1                         # the first slot is free: nothing is being made
+    t = tpl("dy_empty", s.s)
+    ti = t.astype(np.int16)
+    m = cv2.dilate((((ti.min(2) > 215) | (ti.max(2) < 70)).astype(np.uint8)) * 255, np.ones((3, 3), np.uint8))
+    r = cv2.matchTemplate(s.img, t, cv2.TM_CCORR_NORMED, mask=cv2.merge([m, m, m]))
+    r[~np.isfinite(r)] = 0
+    r[r > 1.01] = 0
+    n = 0
+    for _ in range(small_slots):
+        _, mx, _, loc = cv2.minMaxLoc(r)
+        if mx < 0.95:
+            break
+        n += 1
+        cv2.rectangle(r, (loc[0] - 30, loc[1] - 15), (loc[0] + 30, loc[1] + 15), 0, -1)
+    return n
+
+
+def dy_label(s, pt, off=None):
+    """The stock number on the small white label next to a menu picture at `pt`. None if not readable."""
+    img = s.img
+    b, g, r = [img[:, :, i].astype(np.int16) for i in range(3)]
+    wh = ((r > 225) & (g > 225) & (b > 205)).astype(np.uint8)
+    n, lab, st, _c = cv2.connectedComponentsWithStats(wh, 8)
+    best = None
+    k = s.s
+    for i in range(1, n):
+        x, y, w, h, a = [int(v) for v in st[i]]
+        if 50 * k <= w <= 76 * k and 30 * k <= h <= 42 * k and a > 0.55 * w * h:
+            d = float(np.hypot(x + w / 2.0 - pt[0], y + h / 2.0 - pt[1]))
+            if d < 80 * k and (best is None or d < best[0]):
+                best = (d, (x, y, w, h))
+    if best:
+        x, y, w, h = best[1]
+        return read_number(img[max(0, y - 3):y + h + 3, max(0, x - 3):x + w + 3], dark=True)
+    if off:                                # the label touches something white (the cream bowl): fixed place
+        x, y = int(pt[0] + off[0] * k), int(pt[1] + off[1] * k)
+        return read_number(img[max(0, y - 23):y + 23, max(0, x - 37):x + 37], dark=True)
+    return None
+
+
+def grass_point(s, near=None):
+    """A spot of plain grass (nothing on it, no button near it) closest to `near`."""
+    im = s.img.astype(np.int16)
+    b, g, r = im[:, :, 0], im[:, :, 1], im[:, :, 2]
+    m = ((g > 140) & (g - r > 35) & (g - b > 60)).astype(np.float32)
+    kk = int(41 * s.s) | 1
+    solid = cv2.blur(m, (kk, kk)) > 0.97
+    solid[:int(70 * s.s)] = False
+    solid[-int(110 * s.s):] = False
+    solid[:, :int(120 * s.s)] = False
+    solid[:, -int(140 * s.s):] = False
+    ys, xs = np.nonzero(solid)
+    if not len(xs):
+        return None
+    nx, ny = near or (s.w / 2, s.h / 2)
+    i = int(np.argmin((xs - nx) ** 2 + (ys - ny) ** 2))
+    return int(xs[i]), int(ys[i])
+
+
+def window_open(s):
+    return bool(s.find("close_x", 0.75) or s.find("shop_close", 0.75) or red_x(s))
+
+
+def to_grass():
+    """Put a tool menu away with a tap on plain grass; a real window is closed with its X."""
+    s = shot()
+    if window_open(s):
+        close_popups(s)
+        sleep(0.6)
+        return
+    gp = grass_point(s, (250 * s.s, 430 * s.s))
+    if gp:
+        safe_touch(gp[0], gp[1], s, "grass")
+    sleep(0.9)
+
+
+def dairy_view(ty, tx=650):
+    """Slide the farm so that the order board stands at (tx, ty). Returns (screen, board or None)."""
+    close_popups()
+    for _ in range(3):
+        s = shot()
+        brd = s.find("order_board", 0.70)
+        if not brd:
+            if not view_ok(s):
+                zoom_out()
+            s = shot()
+            brd = s.find("order_board", 0.70)
+            if not brd:
+                return s, None
+        k = s.s
+        dx, dyy = tx * k - brd[0], ty * k - brd[1]
+        if abs(dyy) < 25 * k and abs(dx) < 60 * k:
+            return s, brd
+        gp = grass_point(s, (480 * k - dx / 2.0, 250 * k - dyy / 2.0))
+        if not gp or not hayday_in_front():
+            return s, None
+        x2 = max(130 * k, min(830 * k, gp[0] + dx))
+        y2 = max(75 * k, min(425 * k, gp[1] + dyy))
+        dev.shell("input swipe %d %d %d %d 900" % (gp[0], gp[1], int(x2), int(y2)))
+        sleep(1.6)
+    s = shot()
+    brd = s.find("order_board", 0.70)
+    ok = brd and abs(ty * s.s - brd[1]) < 45 * s.s and abs(tx * s.s - brd[0]) < 110 * s.s
+    return s, (brd if ok else None)
+
+
+def dy_pt(brd, s, i, j):
+    """Screen point of place (i, j) on the feed block: i runs 0..3 along its 3 plots, j 0..2 across its 2
+    rows; (0.5, 0.5) is the middle of the first plot. Places below 0 or beyond 3 / 2 lie outside it."""
+    k = s.s
+    return (brd[0] + (DY_L[0] + i * DY_U[0] + j * DY_V[0]) * k, brd[1] + (DY_L[1] + i * DY_U[1] + j * DY_V[1]) * k)
+
+
+DY_PATH = {"all": [(-0.5, -0.5), (0.5, 0.5), (0.5, 1.5), (1.5, 1.5), (1.5, 0.5), (2.5, 0.5), (2.5, 1.5), (3.6, 1.5)],
+           "soy": [(-0.5, -0.5), (0.5, 0.5), (0.5, 1.5), (1.5, 1.5), (1.5, 0.5), (1.5, -0.7)],
+           "corn": [(3.6, -0.6), (2.5, 0.5), (2.5, 1.5), (3.6, 1.5)]}
+DY_TAP = {"soy": (0.5, 0.5), "corn": (2.5, 1.5)}
+
+
+def dy_drag(tool, brd, s, which):
+    """Drag a tool from its menu picture over the plots of `which`. The way in and out runs outside the
+    block, so no other plot is touched (a seed would be sown on every empty plot the finger crosses)."""
+    pts = [dy_pt(brd, s, i, j) for i, j in DY_PATH[which]]
+    k = s.s
+    # where is the tool, seen from the block?  j < 0 is the open side all ways in start from
+    rx, ry = (tool[0] - brd[0]) / k - DY_L[0], (tool[1] - brd[1]) / k - DY_L[1]
+    det = DY_U[0] * DY_V[1] - DY_U[1] * DY_V[0]
+    tj = (DY_U[0] * ry - DY_U[1] * rx) / det
+    via = []
+    if tj > -0.4:                                      # the tool is not on the open side: go up first
+        via = [(tool[0], min(tool[1], dy_pt(brd, s, 3, 0)[1] - 30 * k))]
+    drag_path([tool] + via + pts + pts[::-1])
+
+
+def dy_plot(brd, s, crop):
+    """Tap the first plot of a crop's part of the feed block. Returns (kind, tool, screen, board):
+    kind "sickle" / "seed" / "growing"; screen and board as they are with the menu open."""
+    p = dy_pt(brd, s, *DY_TAP[crop])
+    if not safe_touch(p[0], p[1], s, "feed plot"):
+        return "growing", None, s, brd
+    sleep(1.2)
+    m = shot()
+    b1 = m.find("order_board", 0.70)
+    for _ in range(4):                                 # the camera slides when a menu opens: wait for it
+        sleep(0.25)
+        m = shot()
+        b2 = m.find("order_board", 0.70)
+        if b1 and b2 and abs(b1[0] - b2[0]) + abs(b1[1] - b2[1]) < 3:
+            break
+        b1 = b2
+    nb = m.find("order_board", 0.70)
+    sk = m.find("sickle2", 0.75) or m.find("sickle", 0.75)
+    if sk and nb:
+        x1, y1, x2, y2 = sk[3]
+        return "sickle", (x1 + (x2 - x1) * 0.30, y1 + (y2 - y1) * 0.30), m, nb
+    if window_open(m):
+        close_popups(m)
+        return "growing", None, m, nb or brd
+    if nb and (dy_find(m, "dy_seed_soy", 0.80) or dy_find(m, "dy_seed_corn", 0.80)):
+        return "seed", None, m, nb
+    if sk or dy_find(m, "dy_seed_soy", 0.80):
+        problem("order board hidden by the tool menu", "feed plots skipped this time", m)
+    return "growing", None, m, nb or brd
+
+
+def dairy_field():
+    """Cut the feed crops that are ripe and sow again - only while the silo is short of them."""
+    d = dairy_st()
+    for crop, pic, limit, grow, plots in (("corn", "dy_seed_corn", CORN_STOCK, CORN_SECONDS, 2),
+                                          ("soy", "dy_seed_soy", SOY_STOCK, SOY_SECONDS, 4)):
+        if time.time() < d[crop + "_at"]:
+            continue
+        s, brd = dairy_view(300)
+        if not brd:
+            break
+        kind, tool, m, nb = dy_plot(brd, s, crop)
+        if kind == "sickle":
+            dy_drag(tool, nb, m, "all")
+            log("dairy: feed crops cut")
+            step("dairy_cut")
+            progress()
+            sleep(2.0)
+            if window_open(shot()):
+                close_popups()
+            s, brd = dairy_view(300)
+            if not brd:
+                break
+            kind, tool, m, nb = dy_plot(brd, s, crop)
+        d[crop + "_at"] = time.time() + 300            # growing, or nothing to do: look again later
+        if kind == "seed":
+            for nm, key in (("dy_seed_soy", "soy"), ("dy_seed_corn", "corn")):
+                pt = dy_find(m, nm, 0.80)
+                v = dy_label(m, pt) if pt else None
+                if v is not None:
+                    d[key] = v
+            ic = dy_find(m, pic, 0.80)
+            have = d[crop]
+            if ic and have != 0 and have < limit:
+                dy_drag(ic, nb, m, crop)
+                sleep(1.3)
+                to_grass()
+                s, brd = dairy_view(300)
+                if not brd:
+                    break
+                k2 = dy_plot(brd, s, crop)[0]          # sown? then the plot answers with its timer now
+                if k2 == "seed":
+                    problem("feed crop was not sown", crop, shot())
+                    d[crop + "_at"] = time.time() + 120
+                else:
+                    n = plots if have < 0 else min(plots, have)
+                    if have > 0:
+                        d[crop] = have - n
+                    d[crop + "_at"] = time.time() + grow + 10
+                    log("dairy: %s sown" % crop)
+                    step("dairy_sow", crop=crop)
+                    progress()
+            else:
+                d[crop + "_at"] = time.time() + 900    # enough in the silo: the plots rest
+        save_state()
+        to_grass()
+    d["crop_at"] = min(d["soy_at"], d["corn_at"])
+    save_state()
+
+
+def dairy_mill():
+    """Collect finished cow feed and start only as many batches as the next feeding needs."""
+    d = dairy_st()
+    s, brd = dairy_view(300)
+    if not brd:
+        return
+    k = s.s
+    ic = None
+    for _ in range(3):                                 # a tap on a mill with finished feed only collects it
+        safe_touch(brd[0] + DY_AT["mill"][0] * k, brd[1] + DY_AT["mill"][1] * k, s, "feed mill")
+        sleep(1.5)
+        s = shot()
+        if window_open(s):
+            close_popups(s)
+            return
+        ic = dy_find(s, "dy_mill_feed", 0.80)
+        if ic:
+            break
+        brd = s.find("order_board", 0.70) or brd
+    if not ic:
+        problem("feed mill menu did not open", "", s)
+        to_grass()
+        return
+    v = dy_label(s, ic)
+    if v is not None:
+        d["feed"] = v
+    free = dy_free_slots(s, 2)
+    busy = 3 - free
+    need = COWS - d["feed"] - 3 * busy
+    want = min(free, (need + 2) // 3) if need > 0 else 0
+    if d["soy"] >= 0 and d["corn"] >= 0:
+        want = min(want, d["soy"] // 2, d["corn"])
+    made = 0
+    for _ in range(want):
+        drag_path([ic, (ic[0] + 80 * k, ic[1] + 15 * k), (ic[0] + 160 * k, ic[1] + 25 * k)])
+        sleep(1.4)
+        s = shot()
+        if window_open(s):                             # "not enough resources": never the diamond button
+            close_popups(s)
+            d["soy"] = min(d["soy"], 1) if d["soy"] >= 0 else d["soy"]
+            break
+        f2 = dy_free_slots(s, 2)
+        if f2 >= free:
+            break                                      # nothing went in
+        free = f2
+        made += 1
+        d["soy"] = max(0, d["soy"] - 2) if d["soy"] >= 0 else d["soy"]
+        d["corn"] = max(0, d["corn"] - 1) if d["corn"] >= 0 else d["corn"]
+        ic = dy_find(s, "dy_mill_feed", 0.80) or ic
+    busy = 3 - free if not window_open(s) else busy + made
+    d["mill_at"] = time.time() + FEED_SECONDS * busy + 5 if busy else 0
+    d["mill_look"] = time.time() + (300 if not busy and d["feed"] < COWS else 0)   # no crops yet: later
+    if made:
+        log("dairy: %d batch(es) of cow feed started (feed in the barn: %d)" % (made, d["feed"]))
+        step("dairy_feed_made", batches=made)
+        progress()
+    save_state()
+    to_grass()
+
+
+def dy_cow_path(brd, s):
+    """Rows over the whole cow pasture (the cows walk about in it), seen from the order board."""
+    k = s.s
+    pts = []
+    for i, gy in enumerate(range(-410, -312, 9)):
+        y = max(14 * k, brd[1] + gy * k)
+        row = [(brd[0] - 120 * k, y), (brd[0] + 90 * k, y)]
+        pts += row if i % 2 == 0 else row[::-1]
+    return pts
+
+
+def dairy_cows():
+    """Collect the milk when it is ready, then feed the cows (only all of them at once)."""
+    d = dairy_st()
+    now = time.time()
+    milk_due = d["fed"] != 0 and now >= d["fed_at"] + MILK_SECONDS
+    feed_due = d["feed"] >= COWS and (d["fed"] <= 0 or milk_due)
+    if not (milk_due or feed_due):
+        return
+    for job in ("milk", "feed"):
+        if (job == "milk" and not milk_due) or (job == "feed" and not feed_due):
+            continue
+        s, brd = dairy_view(430)
+        if not brd:
+            return
+        k = s.s
+        safe_touch(brd[0] + DY_AT["cow"][0] * k, brd[1] + DY_AT["cow"][1] * k, s, "cow")
+        sleep(1.4)
+        s = shot()
+        if window_open(s):
+            close_popups(s)
+            return
+        brd = s.find("order_board", 0.70) or brd
+        tool = dy_find(s, "dy_cow_bucket" if job == "milk" else "dy_cow_feed", 0.80)
+        if not tool:
+            if job == "feed" and dy_find(s, "dy_cow_bucket", 0.80):
+                d["feed"] = 0                          # the sack is grey: no feed in the barn after all
+            else:
+                problem("cow menu did not open", job, s)
+            to_grass()
+            continue
+        before = dy_label(s, tool) if job == "feed" else None
+        pts = dy_cow_path(brd, s)
+        drag_path([tool] + pts + pts[::-1] + ([tool] if job == "milk" else []))
+        sleep(1.5)
+        s2 = shot()
+        if window_open(s2):
+            close_popups(s2)
+        if job == "milk":
+            got = d["fed"] if d["fed"] > 0 else COWS   # not known (first visit): the dairy will show it
+            d["milk"] += got
+            d["fed"] = 0
+            log("dairy: milk collected")
+            step("dairy_milk", cows=got)
+        else:
+            after = dy_label(s2, tool)                 # the sack's label: what is left in the barn
+            n = before - after if before is not None and after is not None and before >= after else COWS
+            if before == 0:
+                d["feed"] = 0                          # no feed in the barn after all
+                save_state()
+                to_grass()
+                continue
+            if n <= 0:
+                d["fed_at"] = time.time() - MILK_SECONDS + 600     # nobody was hungry: milk first, soon
+                d["fed"] = COWS
+                save_state()
+                to_grass()
+                continue
+            d["feed"] = after if after is not None else max(0, d["feed"] - n)
+            d["fed"] = n
+            d["fed_at"] = time.time()
+            log("dairy: %d cows fed - milk in 60 min" % n)
+            step("dairy_cows_fed", cows=n)
+        progress()
+        save_state()
+        to_grass()
+
+
+def dairy_cream():
+    """Collect finished cream and put the milk that is in the barn into the dairy."""
+    d = dairy_st()
+    s, brd = dairy_view(300)
+    if not brd:
+        return
+    k = s.s
+    ic = None
+    for _ in range(3):                                 # a tap on a dairy with finished cream only collects it
+        safe_touch(brd[0] + DY_AT["dairy"][0] * k, brd[1] + DY_AT["dairy"][1] * k, s, "dairy")
+        sleep(1.5)
+        s = shot()
+        if window_open(s):
+            close_popups(s)
+            return
+        ic = dy_find(s, "dy_cream", 0.80)
+        if ic:
+            break
+        brd = s.find("order_board", 0.70) or brd
+    if not ic:
+        problem("dairy menu did not open", "", s)
+        to_grass()
+        return
+    v = dy_label(s, ic, off=(-57, -36))
+    if v is not None:
+        d["cream"] = v
+    free = dy_free_slots(s, 1)
+    made = 0
+    for _ in range(min(free, d["milk"])):
+        drag_path([ic, (ic[0] + 20 * k, ic[1] + 90 * k), (ic[0] + 35 * k, ic[1] + 175 * k)])
+        sleep(1.4)
+        s = shot()
+        if window_open(s):                             # no milk after all: close with the X, never diamonds
+            close_popups(s)
+            d["milk"] = 0
+            break
+        f2 = dy_free_slots(s, 1)
+        if f2 >= free:
+            break
+        free = f2
+        made += 1
+        d["milk"] -= 1
+        ic = dy_find(s, "dy_cream", 0.80) or ic
+    busy = 2 - free
+    d["cream_at"] = time.time() + CREAM_SECONDS * (1 if d["milk"] > 0 else busy) + 5 if busy else 0
+    if made:
+        log("dairy: %d cream started (cream in the barn: %d, milk left: %d)" % (made, d["cream"], d["milk"]))
+        step("dairy_cream_made", n=made)
+        progress()
+    save_state()
+    to_grass()
+
+
+def dairy_round():
+    """One visit to whatever is due in the dairy chain. Short, so the wheat is never kept waiting long."""
+    d = dairy_st()
+    now = time.time()
+    try:
+        if now >= d["crop_at"]:
+            dairy_field()
+        if (d["mill_at"] and now >= d["mill_at"]) or (d["feed"] < COWS and not d["mill_at"]
+                                                      and now >= d.get("mill_look", 0)):
+            dairy_mill()
+        dairy_cows()
+        if ((d["cream_at"] and time.time() >= d["cream_at"]) or (d["milk"] > 0 and not d["cream_at"])
+                or not d.get("seen_dairy")):
+            d["seen_dairy"] = 1
+            dairy_cream()
+    finally:
+        now = time.time()
+        times = [d["crop_at"]]
+        if d["mill_at"]:
+            times.append(d["mill_at"])
+        elif d["feed"] < COWS:
+            times.append(d.get("mill_look", 0))
+        if d["cream_at"]:
+            times.append(d["cream_at"])
+        if d["fed"] != 0:
+            times.append(d["fed_at"] + MILK_SECONDS)
+        d["next"] = min(max(now + 60, min(times)), now + 900)
+        save_state()
+        close_popups()
+        s = shot()
+        if not view_ok(s):
+            recenter() if s.find("shop_stall", 0.68) else zoom_out()
+
+
 def field_state(scr, path):
     """(ripe fraction, empty fraction) of the WHOLE wheat field area in this picture -
     also the parts the sweep did not pass over, so a missed row cannot go unnoticed."""
@@ -3813,6 +4307,10 @@ def main():
                     bakery_cycle(sb)
                     continue
                 state["bake_next"] = time.time() + 20
+            if dairy_due() and (GROW["at"] - time.time() > 45 or time.time() - dairy_st()["next"] > 150):
+                dairy_round()
+                last_zoom = time.time()
+                continue
             if time.time() - state.get("last_shop", 0) > 45 and time.time() >= state.get("shop_full_until", 0):
                 state["last_shop"] = time.time()
                 sc2 = shot()

@@ -16,7 +16,7 @@ android {
         targetSdk = 28
         val build = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
         versionCode = 1000 + build
-        versionName = "5.55 · build $build"
+        versionName = "5.56 · build $build"
         ndk {
             abiFilters += listOf("x86", "x86_64")      // LDPlayer
         }
