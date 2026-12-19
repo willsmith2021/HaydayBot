@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.43"
+VERSION = "5.44"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -757,10 +757,14 @@ def _digit_tpls():
     return _digits
 
 
-def read_number(img):
-    """Read white, black-outlined game digits in an image crop. None if unsure."""
+def read_number(img, dark=False):
+    """Read the game's white, black-outlined digits in an image crop. dark=True: the same digits
+    on a cream label (the seed menu's count), where the label itself is nearly white. None if unsure."""
     b, g, r = [img[:, :, i].astype(np.int16) for i in range(3)]
-    wh = ((r > 215) & (g > 215) & (b > 205)).astype(np.uint8)
+    if dark:                                   # label is cream: only the pure white inside of the digits counts
+        wh = ((r > 232) & (g > 232) & (b > 236)).astype(np.uint8)
+    else:
+        wh = ((r > 215) & (g > 215) & (b > 205)).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(wh, 4)
     hs, ws = img.shape[:2]
     parts = []
@@ -1333,6 +1337,17 @@ def seed_badge(scr, h):
     cream = ((r > 225) & (g > 215) & (b > 175) & (r - b < 70)).mean()
     dark = ((r < 110) & (g < 100) & (b < 100)).mean()
     return cream >= 0.50 and dark >= 0.03
+
+
+def seed_count(scr, h):
+    """The number on the wheat seed's count label in the open seed menu: how much wheat there
+    really is. Read from the game itself, so the bot never has to guess its seed stock."""
+    k = scr.s
+    cx, cy = int(h[0]), int(h[1])
+    x1, x2, y1, y2 = cx - int(86 * k), cx - int(24 * k), cy - int(31 * k), cy + int(9 * k)
+    if x1 < 0 or y1 < 0 or x2 > scr.w or y2 > scr.h:
+        return None
+    return read_number(scr.img[y1:y2, x1:x2], dark=True)
 
 
 def seed_menu_open(scr, thr=0.66):
@@ -2554,6 +2569,10 @@ def probe(scr, path, want=None):
     if seed and menu and (ripe_here < 0.25 or seed_badge(s2, seed)):
         danger = any(x1 <= seed[0] <= x2 and y1 <= seed[1] <= y2 for x1, y1, x2, y2, n in s2.danger_boxes())
         if not danger:
+            n_seed = seed_count(s2, seed)            # the real stock, written on the seed's own label
+            if n_seed is not None and n_seed != state.get("wheat"):
+                state["wheat"] = n_seed
+                save_state()
             return "seed", (seed[0], seed[1]), p0
     if empty_here and not (sk or seed):
         dbg(s2, "probe_empty_no_menu")
