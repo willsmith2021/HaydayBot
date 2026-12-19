@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.44"
+VERSION = "5.45"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -2983,8 +2983,10 @@ def sell(scr):
                 s = shot()
         if rnd == 0:
             s = sell_bread(s)                 # bread first, so it always gets a crate
-        # 2) fill every free slot
-        listed = 0
+        # 2) fill every free slot: the full crates in one fast go, the rest (a smaller last crate) carefully
+        listed, s = fast_fill(s)
+        if listed:
+            sold_any = True
         while True:                           # list_one() reads the real silo count and stops at the reserve
             cs = s.find("create_sale", 0.65)
             if not cs:
@@ -3047,6 +3049,72 @@ SEED_FIRST = {"on": False, "rounds": 0}   # empty plots are waiting: read the si
 
 
 SALE_QTY_MINUS = (595 / 960.0, 150 / 540.0)     # the "-" next to the amount in the New Sale window
+
+
+def fast_fill(s):
+    """Fill the free shop slots with wheat in one go.
+    The count is read ONCE in the first New Sale window; from it and the number of free slots the
+    full crates are worked out, and each is then listed with a fixed run of taps (slot - wheat -
+    lowest price - put on sale). Per crate only one picture is taken, to be sure the New Sale
+    window with the wheat really is open before anything inside it is tapped - so no tap can
+    land on another window. A last crate smaller than SELL_QTY is left to the careful listing.
+    Returns (crates listed, fresh shop picture)."""
+    free = s.find_all("create_sale", 0.65)
+    if len(free) < 2 or SEED_FIRST["on"]:
+        return 0, s
+    if not safe_touch(free[0][0], free[0][1], s, "new sale"):
+        return 0, s
+    sleep(0.7)
+    w = to_silo_tab(shot())
+    tile = wheat_tile(w) if sale_view(w) == "silo" else None
+    n = sale_wheat_count(w) if tile else None
+    k = 0 if n is None else min(len(free), (n - reserve()) // SELL_QTY)
+    if k < 1:
+        if sale_view(w) is not None:
+            close_one(w)
+        return 0, shot()
+    px, py = sale_pos(w, "price_min", "price_min", SALE_PRICE_MIN)
+    ux, uy = sale_pos(w, "put", "put_on_sale", SALE_PUT)
+    boxes = w.danger_boxes()
+    def ok(x, y):
+        return not any(x1 <= x <= x2 and y1 <= y <= y2 for x1, y1, x2, y2, _n in boxes)
+    if not (ok(tile[0], tile[1]) and ok(px, py) and ok(ux, uy)):
+        close_one(w)
+        return 0, shot()
+    done = 0
+    t0 = time.time()
+    for i in range(k):
+        if i > 0:
+            TOUCH.tap(int(free[i][0]), int(free[i][1]))        # a slot seen free in the shop picture
+            sleep(0.45)
+            w2 = shot()
+            if sale_view(w2) != "silo" or gold_share(w2, tile) < 0.38:
+                if sale_view(w2) is not None or w2.find("close_x", 0.75):
+                    close_one(w2)                               # not the wheat list: stop, tap nothing in it
+                break
+        TOUCH.tap(int(tile[0]), int(tile[1]))                   # wheat
+        sleep(0.22)
+        TOUCH.tap(int(px), int(py))                             # lowest price
+        sleep(0.15)
+        TOUCH.tap(int(ux), int(uy))                             # put on sale
+        sleep(0.5)
+        done += 1
+    s2 = shot()
+    if sale_view(s2) is not None:                               # the last one did not go through
+        close_one(s2)
+        done = max(0, done - 1)
+        s2 = shot()
+    if done:
+        left = n - done * SELL_QTY
+        state["wheat"] = left
+        state["silo_full"] = False
+        _last_count.update({"n": left, "t": time.time()})
+        save_state()
+        progress()
+        log("listed %d crates of %d wheat at 1 coin in %.0f s (wheat left %d)" % (done, SELL_QTY, time.time() - t0, left))
+        for _ in range(done):
+            step("listed", qty=SELL_QTY)
+    return done, s2
 
 
 def list_one(cs, s):
