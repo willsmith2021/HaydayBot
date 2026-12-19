@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.46"
+VERSION = "5.47"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -2989,8 +2989,8 @@ def sell(scr):
             sold_any = True
         while True:                           # list_one() reads the real silo count and stops at the reserve
             cs = s.find("create_sale", 0.65)
-            if not cs:
-                break
+            if not cs or no_wheat_to_sell():
+                break                          # counted already: no need to open an empty slot again
             if len(s.find_all("create_sale", 0.65)) >= 2:
                 # more free slots have appeared (collected crates turn free a moment later): fast again
                 more, s = fast_fill(s)
@@ -3055,6 +3055,18 @@ def close_one(s):
 
 
 _last_count = {}
+
+
+def counted(n):
+    """Remember the wheat count just read in a New Sale window (wheat only grows by a harvest)."""
+    _last_count.update({"n": n, "t": time.time(), "stale": False})
+
+
+def no_wheat_to_sell():
+    """The silo was counted since the last harvest and holds no more than the reserve:
+    opening an empty shop slot again would only show the same number."""
+    n = _last_count.get("n")
+    return n is not None and not _last_count.get("stale", True) and n <= reserve() and not SEED_FIRST["on"]
 SEED_FIRST = {"on": False, "rounds": 0}   # empty plots are waiting: read the silo, do not sell yet
 
 
@@ -3070,7 +3082,7 @@ def fast_fill(s):
     land on another window. A last crate smaller than SELL_QTY is left to the careful listing.
     Returns (crates listed, fresh shop picture)."""
     free = s.find_all("create_sale", 0.65)
-    if len(free) < 2 or SEED_FIRST["on"]:
+    if len(free) < 2 or SEED_FIRST["on"] or no_wheat_to_sell():
         return 0, s
     if not safe_touch(free[0][0], free[0][1], s, "new sale"):
         return 0, s
@@ -3079,6 +3091,9 @@ def fast_fill(s):
     tile = wheat_tile(w) if sale_view(w) == "silo" else None
     n = sale_wheat_count(w) if tile else None
     k = 0 if n is None else min(len(free), (n - reserve()) // SELL_QTY)
+    if n is not None:
+        counted(n)
+        state["wheat"] = n
     if k < 1:
         if sale_view(w) is not None:
             close_one(w)
@@ -3118,7 +3133,7 @@ def fast_fill(s):
         left = n - done * SELL_QTY
         state["wheat"] = left
         state["silo_full"] = False
-        _last_count.update({"n": left, "t": time.time()})
+        counted(left)
         save_state()
         progress()
         log("listed %d crates of %d wheat at 1 coin in %.0f s (wheat left %d)" % (done, SELL_QTY, time.time() - t0, left))
@@ -3154,7 +3169,7 @@ def list_one(cs, s):
         log("wheat count read as %d but %d expected - using %d" % (n, exp, exp))
         n = exp
     if n is not None:
-        _last_count.update({"n": n, "t": time.time()})
+        counted(n)
         state["wheat"] = n
         if SEED_FIRST["on"] and n > 0:
             log("silo really has %d wheat - the empty plots get sown first, selling comes after" % n)
@@ -3198,7 +3213,7 @@ def list_one(cs, s):
         return False
     state["wheat"] = max(0, state.get("wheat", 0) - qty)
     if n is not None:
-        _last_count.update({"n": n - qty, "t": time.time()})
+        counted(n - qty)
     state["silo_full"] = False
     save_state()
     progress()
@@ -3493,6 +3508,7 @@ def main():
                     t0 = time.time()
                     double_sweep(tool, path)
                     log("harvest sweep done (%.1fs)" % (time.time() - t0))
+                    _last_count["stale"] = True        # new wheat came in: the silo is counted again
                     progress()
                     state["wheat"] = min(150, state.get("wheat", 0) + 2 * max(1, state.get("plots", 0) or 10))
                     save_state()
