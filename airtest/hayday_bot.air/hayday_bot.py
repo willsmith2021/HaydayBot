@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.54"
+VERSION = "5.55"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -804,20 +804,30 @@ def wheat_tile(s):
     best = None
     for h in s.find_all("silo_wheat", 0.50, region=(185 * s.s, 95 * s.s, 535 * s.s, 520 * s.s)):
         g = gold_share(s, h)
-        if g >= 0.38 and (best is None or h[2] + g > best[0]):
+        if g >= GOLD_MIN and (best is None or h[2] + g > best[0]):
             best = (h[2] + g, h)
     return best[1] if best else None
 
 
 def gold_share(s, h):
-    """Share of wheat-gold pixels in the icon at `h` (wheat ~0.4-0.5, corn ~0.16, carrot ~0.2)."""
+    """How much of the icon at `h` is wheat-gold, counted among its COLOURED pixels only
+    (wheat ~0.75, corn ~0.3-0.63, carrot ~0.58). The white digits of the count lying over the icon
+    and the cream paper behind it are left out: with a three-digit count ("188") covering half the
+    wheat, the share of the whole patch fell under the limit and the wheat was 'not seen'."""
     k = s.s
     cx, cy = int(h[0]), int(h[1])
     p = s.img[max(0, cy - int(26 * k)):cy + int(22 * k), max(0, cx - int(26 * k)):cx + int(18 * k)].astype(np.int16)
     if p.size == 0:
         return 0.0
     b, g, r = p[..., 0], p[..., 1], p[..., 2]
-    return float(((r > 190) & (g > 150) & (b < 120) & (r >= g)).mean())
+    col = (p.max(axis=2) - p.min(axis=2)) > 60
+    n = int(col.sum())
+    if n < 150 * k * k:
+        return 0.0
+    return float((col & (r > 190) & (g > 150) & (b < 120) & (r >= g)).sum()) / n
+
+
+GOLD_MIN = 0.68        # wheat icon: at least this share of gold (see gold_share)
 
 
 def sale_wheat_count(s):
@@ -3233,7 +3243,7 @@ def fast_fill(s):
             TOUCH.tap(int(free[i][0]), int(free[i][1]))        # a slot seen free in the shop picture
             sleep(0.45)
             w2 = shot()
-            if sale_view(w2) != "silo" or gold_share(w2, tile) < 0.38:
+            if sale_view(w2) != "silo" or gold_share(w2, tile) < GOLD_MIN:
                 if sale_view(w2) is not None or w2.find("close_x", 0.75):
                     close_one(w2)                               # not the wheat list: stop, tap nothing in it
                 break
