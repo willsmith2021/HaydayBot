@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.41"
+VERSION = "5.42"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -2382,9 +2382,23 @@ def grow_timer(scr):
 
 
 
+PROBE_FRONT_ONLY = True   # the bot taps ONE plot only: the one in front of the puppet. Never a plot elsewhere.
+
+
 def probe_point(scr, path, want=None):
     """The field point nearest the puppet - the ONLY place the bot taps on the fields.
-    want='ripe' / 'empty' (only used to finish plots that were missed): the nearest such plot."""
+    want='ripe' / 'empty' (used to finish plots that were missed): with PROBE_FRONT_ONLY the same
+    front plot, and only if it is in that state - else None (the missed plots wait for the next
+    round; the bot does not go tapping around the field)."""
+    if want and PROBE_FRONT_ONLY:
+        q = probe_point(scr, path)
+        if not q:
+            return None
+        r8 = int(8 * scr.s)
+        if want == "ripe":
+            return q if near(scr.ripe_mask(), q, r8) > 0.5 else None
+        busy = scr.ripe_mask() | growing_mask(scr)
+        return q if (near(scr.soil_mask(), q, r8) > 0.45 and near(busy, q, r8) < 0.05) else None
     pup = puppet_pos(scr) or LAYOUT.get("anchor")     # puppet hidden by a menu: its last known place
     if not pup or not path:
         return None
