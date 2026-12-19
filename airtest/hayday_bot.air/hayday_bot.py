@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.50"
+VERSION = "5.51"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1019,7 +1019,14 @@ def visitor_people(scr):
             continue                     # the exact tap point must clearly be "not the background"
         out.append((bot, float(x1 + tx), float(y1 + ty)))
     out.sort(reverse=True)               # front-most first
-    return [(px, py) for a, px, py in out[:4]]
+    # never a spot under the game's own counters (coins, diamonds, event points, gift buttons in the
+    # top right corner): when the house lies under them, their digits look like "something standing
+    # there", and a tap on them opens a game window instead of a visitor
+    kx, ky = scr.w / 960.0, scr.h / 540.0
+    hud = [(760, 0, 960, 54), (825, 46, 960, 90), (800, 96, 960, 148)]
+    def on_hud(px, py):
+        return any(x1 * kx - 6 <= px <= x2 * kx and y1 * ky - 6 <= py <= y2 * ky + 6 for x1, y1, x2, y2 in hud)
+    return [(px, py) for a, px, py in out if not on_hud(px, py)][:4]
 
 
 def vis_fixed(p):
