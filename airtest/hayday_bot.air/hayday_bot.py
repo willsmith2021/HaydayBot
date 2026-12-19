@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.57"
+VERSION = "5.58"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -2915,16 +2915,34 @@ def sale_tab(s, which):
 
 def sale_view(s):
     """Which list the New Sale window shows: 'silo', 'barn' or None (window not open).
-    The two titles look alike ("Silo Storage" / "Barn Storage"), so the better match decides -
-    a fixed threshold once mistook the barn for the silo."""
+    The two titles differ only in their first word ("Silo Storage" / "Barn Storage"), and the shared
+    "Storage:" alone once made a barn title pass for the silo. So after the title is found, only
+    its first word is compared, on the full-size picture."""
     ha = s.find_all("sale_title", 0.50)
     hb = s.find_all("barn_title", 0.50)
     a = ha[0][2] if ha else 0.0
     b = hb[0][2] if hb else 0.0
     if max(a, b) < 0.70:
         return None
-    view = "silo" if a > b else "barn"
-    if abs(a - b) >= 0.08:                     # only when the title is read without doubt
+    top = ha[0] if a >= b else hb[0]
+    k = s.s
+    x1, y1 = int(max(0, top[3][0] - 14 * k)), int(max(0, top[3][1] - 10 * k))
+    x2, y2 = int(top[3][0] + 75 * k), int(top[3][3] + 10 * k)
+    reg = s.img[y1:y2, x1:x2]
+    silo_w = tpl("sale_title", k)
+    silo_w = silo_w[:, :int(silo_w.shape[1] * 0.335)]          # just the word "Silo"
+    barn_w = tpl("barn_title", k)
+    sc = []
+    for t in (silo_w, barn_w):
+        if reg.shape[0] < t.shape[0] or reg.shape[1] < t.shape[1]:
+            sc.append(0.0)
+        else:
+            sc.append(float(cv2.matchTemplate(reg, t, cv2.TM_CCOEFF_NORMED).max()))
+    if max(sc) >= 0.55 and abs(sc[0] - sc[1]) >= 0.05:
+        view = "silo" if sc[0] > sc[1] else "barn"
+    else:
+        view = "silo" if a > b else "barn"
+    if abs(a - b) >= 0.08 and (view == "silo") == (a > b):     # only when the title is read without doubt
         note_capacity(s, view, ha[0] if view == "silo" else hb[0])
     return view
 
