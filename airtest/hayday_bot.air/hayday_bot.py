@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.40"
+VERSION = "5.41"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1716,29 +1716,38 @@ LIVE_FIELD = True      # read the field afresh from every picture (no stored out
 def live_sweep(scr, pup):
     """The sweep over the field AS IT IS IN THIS PICTURE: the block of plots next to the puppet,
     whatever their state (bare, growing, ripe - also mixed). Nothing is remembered from other
-    farms, zooms or field shapes, so a changed field, another account or a moved camera cannot
-    make the sweep miss rows or run over the road.
-    Only two things are kept for a moment: with a tool menu lying over the field the last clean
-    sweep is used (moved with the puppet), and one picture in which much of the field is hidden
-    (stars, a popup closing, fog) does not replace a fuller sweep seen seconds before."""
+    farms or field shapes, so a changed field or another account cannot make the sweep miss rows
+    or run over the road.
+    A field can only be seen SMALLER than it is (flying stars after a harvest, fog, a popup
+    closing, a tool menu) - never bigger. So the fullest sweep of the last 3 minutes is kept and
+    used whenever the present picture shows clearly less of the field; it is dropped when it gets
+    old or when the zoom has changed."""
     menu = scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or seed_menu_open(scr)
-    last = LAYOUT.get("live")                         # (path, puppet, plots, time)
+    best = LAYOUT.get("live")                         # (path, puppet, plots, time, shop distance)
+    now = time.time()
     def moved(lv):
         dx, dy = pup[0] - lv[1][0], pup[1] - lv[1][1]
         return [(int(x + dx), int(y + dy)) for x, y in lv[0]]
+    if best and now - best[3] > 180:
+        best = None
     if menu:
-        return moved(last) if last else None
+        return moved(best) if best else None
+    d = shop_dist(scr, pup)
+    if best and d and best[4] and abs(d / best[4] - 1.0) > 0.04:
+        best = None                                   # zoom changed: the kept sweep no longer fits
     if not learn_layout(scr, field_mask(scr), pup):
-        return moved(last) if last and time.time() - last[3] < 120 else None
+        return moved(best) if best else None
     path = [(int(x), int(y)) for x, y in LAYOUT["path"]]
     plots = LAYOUT.get("plots", 0)
-    if last and time.time() - last[3] < 45 and plots < 0.75 * last[2] and LAYOUT.get("live_small", 0) < 2:
-        LAYOUT["live_small"] = LAYOUT.get("live_small", 0) + 1      # part of the field hidden in this picture
-        return moved(last)
-    LAYOUT["live_small"] = 0
-    LAYOUT["live"] = (path, pup, plots, time.time())
-    LAYOUT.update({"anchor": pup, "zoom": 1.0, "on_field": 1.0, "locked": False, "good": (scr.img, path)})
-    return path
+    if best and plots < 0.88 * best[2]:
+        LAYOUT["plots"] = best[2]
+        use = moved(best)                             # part of the field is hidden in this picture
+    else:
+        if not best or plots >= best[2]:
+            LAYOUT["live"] = (path, pup, plots, now, d)
+        use = path
+    LAYOUT.update({"anchor": pup, "zoom": 1.0, "on_field": 1.0, "locked": False, "good": (scr.img, use)})
+    return use
 
 
 def sweep(scr):
