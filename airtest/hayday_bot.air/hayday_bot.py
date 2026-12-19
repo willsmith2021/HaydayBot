@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.56"
+VERSION = "5.57"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -40,6 +40,8 @@ DAIRY         = False    # feed crops -> cow feed -> milk -> cream. Its places a
                          # so it is off unless a file "dairy.on" lies next to run_bot.bat (or DAIRY=on in settings.txt)
 BREAD_SELL_MIN = 2       # put bread in the shop once this many loaves were collected
 BREAD_MAX_CRATES = 3     # never fill more shop crates than this with bread (wheat needs the rest)
+CREAM_KEEP    = 6        # cream kept in the barn for visitors and truck orders - what is above it is sold
+CREAM_CRATE_MIN = 4      # ...once at least this many are above it (one crate, highest price)
 
 ANDROID_HOME = os.environ.get("HDBOT_HOME")   # set when the bot runs inside the Android app (APK)
 if ANDROID_HOME:                           # inside the emulator: files live in the app's own folder
@@ -73,7 +75,7 @@ def load_settings(first=False):
     if m == _settings_mtime and not first:
         return
     _settings_mtime = m
-    ints = ("KEEP_IN_SILO", "SELL_QTY", "VISITOR_MIN_COINS", "DRAG_SPEED", "PROBE_EVERY", "BREAD_SELL_MIN", "BREAD_MAX_CRATES")
+    ints = ("KEEP_IN_SILO", "SELL_QTY", "VISITOR_MIN_COINS", "DRAG_SPEED", "PROBE_EVERY", "BREAD_SELL_MIN", "BREAD_MAX_CRATES", "CREAM_KEEP", "CREAM_CRATE_MIN")
     bools = ("VISITOR_DEALS", "RESTART_ON_START", "DEBUG_SHOTS", "PLACE_ADVERT", "MAKE_BREAD", "DAIRY")
     changed = []
     try:
@@ -320,7 +322,7 @@ SHOT_DIR = os.path.join(PARENT, "log_shots")
 
 # The log the user reads keeps what was DONE (cut, sown, sold, baked, visitors) and every PROBLEM.
 # Lines starting with these words are routine steps and go to debug/detail.log only.
-QUIET_LOG = ("starting in", "zooming out", "centering shop", "shop seen but puppet", "field grid learned",
+QUIET_LOG = ("timer bar or menu still", "starting in", "zooming out", "centering shop", "shop seen but puppet", "field grid learned",
              "silo has", "advert not available", "screen still busy", "screen settled", "camera moved up to",
              "farm found after panning", "touch engine ready", "wheat count read as", "fast screenshot failed",
              "exact field outline loaded", "Hay Day is back", "opening Hay Day", "waiting - ", "probe: ",
@@ -3071,6 +3073,119 @@ def sell_bread(s):
     return s
 
 
+def list_cream(cs, s, keep, dry=False):
+    """One crate of cream at the highest price: only what the barn has above `keep` (up to 10).
+    dry=True goes through every step but does not press 'Put on sale'. Returns the number listed."""
+    d = dairy_st()
+    safe_touch(cs[0], cs[1], s, "new sale (cream)")
+    sleep(0.7)
+    s = shot()
+    if sale_view(s) is None:
+        problem("new-sale screen not recognised (cream)", "", s)
+        close_one(s)
+        return 0
+    if sale_view(s) != "barn":
+        for i in range(6):
+            if i in (0, 3):
+                x, y = sale_tab(s, "barn")
+                safe_touch(x, y, s, "barn tab")
+            sleep(0.45)
+            s = shot()
+            if sale_view(s) == "barn":
+                break
+        if sale_view(s) != "barn":
+            problem("barn list did not open", "", s)
+            close_one(s)
+            return 0
+    k = s.s
+    lst = (185 * k, 95 * k, 535 * k, 520 * k)
+    h = None
+    for i in range(7):
+        h = s.find("barn_cream", 0.78, region=lst)
+        if h and h[1] < 425 * k:
+            break                                    # the whole tile with its number is in view
+        if not hayday_in_front():
+            break
+        far = 120 if h else 200                      # seen at the bottom edge: just a little further
+        TOUCH.swipe((int(360 * k), int(430 * k)), (int(360 * k), int((430 - far) * k)), duration=0.6)
+        sleep(0.9)
+        s = shot()
+        h = None
+    dbg(s, "c3_barn")
+    if not h:
+        log("no cream seen in the barn list")
+        close_one(to_silo_tab(s))
+        return 0
+    x1, y1, x2, y2 = [int(v) for v in (h[0] - 5 * k, h[1] - 8 * k, h[0] + 82 * k, h[1] + 58 * k)]
+    n = read_number(s.img[max(0, y1):y2, max(0, x1):x2])
+    if n is None or n > 300:
+        problem("cream count unreadable", "", s)
+        close_one(to_silo_tab(s))
+        return 0
+    d["cream"] = n
+    qty = min(10, n - keep)
+    if qty <= 0:
+        save_state()
+        close_one(to_silo_tab(s))
+        return 0
+    safe_touch(h[0], h[1], s, "pick cream")
+    sleep(0.45)
+    s = shot()
+    if not s.find("barn_cream", 0.66, region=(600 * k, 95 * k, 830 * k, 205 * k)):
+        problem("cream was not selected", "", s)
+        close_one(to_silo_tab(s))
+        return 0
+    for _ in range(min(n, 10) - qty):                # lower the amount so that `keep` stays in the barn
+        TOUCH.tap(int(s.w * SALE_QTY_MINUS[0]), int(s.h * SALE_QTY_MINUS[1]))
+        sleep(0.12)
+    sleep(0.2)
+    s = shot()
+    pm = s.find("price_max", 0.74, region=(560 * k, 250 * k, 820 * k, 320 * k))
+    x, y = (pm[0], pm[1]) if pm else s.P(*PRICE_MAX)
+    safe_touch(x, y, s, "highest price")
+    sleep(0.35)
+    s = shot()
+    dbg(s, "c4_price")
+    if dry:
+        close_one(to_silo_tab(s))
+        return qty
+    put = s.find("put_on_sale", 0.72)
+    x, y = (put[0], put[1]) if put else s.P(*SALE_PUT)
+    safe_touch(x, y, s, "put cream on sale")
+    sleep(0.8)
+    s = shot()
+    if sale_view(s) is not None:
+        problem("cream listing failed", "", s)
+        close_one(to_silo_tab(s))
+        failed()
+        return 0
+    d["cream"] = n - qty
+    save_state()
+    progress()
+    log("%d cream put on sale at the highest price (%d kept in the barn)" % (qty, n - qty))
+    step("cream_listed", qty=qty)
+    return qty
+
+
+def sell_cream(s):
+    """Called inside the open shop: cream above CREAM_KEEP goes on sale, a good crate at a time."""
+    if not DAIRY:
+        return s
+    d = dairy_st()
+    if d["cream"] - CREAM_KEEP < CREAM_CRATE_MIN or time.time() < d.get("cream_try", 0):
+        return s
+    cs = s.find("create_sale", 0.65)
+    if not cs:
+        return s
+    d["cream_try"] = time.time() + 600
+    list_cream(cs, s, CREAM_KEEP)
+    s = shot()
+    if not s.find("shop_close", 0.75):
+        close_popups(s)
+        s = shot()
+    return s
+
+
 def reserve():
     """Wheat to keep: enough seed to replant every field, never less than KEEP_IN_SILO."""
     if LAYOUT.get("plots"):
@@ -3117,6 +3232,7 @@ def sell(scr):
                 s = shot()
         if rnd == 0:
             s = sell_bread(s)                 # bread first, so it always gets a crate
+            s = sell_cream(s)                 # cream above what is kept for visitors and trucks
         # 2) fill every free slot: the full crates in one fast go, the rest (a smaller last crate) carefully
         listed, s = fast_fill(s)
         if listed:
@@ -3566,16 +3682,22 @@ def window_open(s):
 
 
 def to_grass():
-    """Put a tool menu away with a tap on plain grass; a real window is closed with its X."""
-    s = shot()
-    if window_open(s):
-        close_popups(s)
-        sleep(0.6)
-        return
-    gp = grass_point(s, (250 * s.s, 430 * s.s))
-    if gp:
-        safe_touch(gp[0], gp[1], s, "grass")
-    sleep(0.9)
+    """Put a tool menu or a timer bar away with a tap on plain grass; a real window is closed with its X.
+    Looks again afterwards: a bar with a diamond button must not stay on screen."""
+    for near in ((250, 430), (520, 210), (330, 150)):
+        s = shot()
+        if window_open(s):
+            close_popups(s)
+            sleep(0.6)
+            return
+        gp = grass_point(s, (near[0] * s.s, near[1] * s.s))
+        if gp:
+            safe_touch(gp[0], gp[1], s, "grass")
+        sleep(0.9)
+        s = shot()
+        if not s.danger_boxes() and not s.find("sickle2", 0.75) and not s.find("sickle", 0.75):
+            return
+        log("timer bar or menu still open - tapping grass again")
 
 
 def dairy_view(ty, tx=650):
