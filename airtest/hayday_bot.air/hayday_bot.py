@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.37"
+VERSION = "5.38"
 
 import os, sys, time, json, random, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -1650,6 +1650,8 @@ def learn_layout(scr, fm=None, pup=None):
     LAYOUT["path"] = path
     LAYOUT["t"] = time.time()
     sig = (len(blocks), sum(len(l) for l in blocks), LAYOUT.get("plots", 0))
+    if LIVE_FIELD:                         # read from every picture: only report a real change of the field
+        sig = (len(blocks), int(round(LAYOUT.get("plots", 0) / 5.0)))
     if sig != LAYOUT.get("sig"):
       LAYOUT["sig"] = sig
       log("field grid learned: %d blocks, %d sweep lines, %d points, ~%d plots%s" % (
@@ -1686,6 +1688,37 @@ def shop_dist(scr, pup):
     return float(np.hypot(sh[0] - pup[0], sh[1] - pup[1]))
 
 
+LIVE_FIELD = True      # read the field afresh from every picture (no stored outline) - works on any farm
+
+
+def live_sweep(scr, pup):
+    """The sweep over the field AS IT IS IN THIS PICTURE: the block of plots next to the puppet,
+    whatever their state (bare, growing, ripe - also mixed). Nothing is remembered from other
+    farms, zooms or field shapes, so a changed field, another account or a moved camera cannot
+    make the sweep miss rows or run over the road.
+    Only two things are kept for a moment: with a tool menu lying over the field the last clean
+    sweep is used (moved with the puppet), and one picture in which much of the field is hidden
+    (stars, a popup closing, fog) does not replace a fuller sweep seen seconds before."""
+    menu = scr.find("sickle2", 0.75) or scr.find("sickle", 0.75) or seed_menu_open(scr)
+    last = LAYOUT.get("live")                         # (path, puppet, plots, time)
+    def moved(lv):
+        dx, dy = pup[0] - lv[1][0], pup[1] - lv[1][1]
+        return [(int(x + dx), int(y + dy)) for x, y in lv[0]]
+    if menu:
+        return moved(last) if last else None
+    if not learn_layout(scr, field_mask(scr), pup):
+        return moved(last) if last and time.time() - last[3] < 120 else None
+    path = [(int(x), int(y)) for x, y in LAYOUT["path"]]
+    plots = LAYOUT.get("plots", 0)
+    if last and time.time() - last[3] < 45 and plots < 0.75 * last[2] and LAYOUT.get("live_small", 0) < 2:
+        LAYOUT["live_small"] = LAYOUT.get("live_small", 0) + 1      # part of the field hidden in this picture
+        return moved(last)
+    LAYOUT["live_small"] = 0
+    LAYOUT["live"] = (path, pup, plots, time.time())
+    LAYOUT.update({"anchor": pup, "zoom": 1.0, "on_field": 1.0, "locked": False, "good": (scr.img, path)})
+    return path
+
+
 def sweep(scr):
     """The sweep over every plot, placed relative to the puppet.
     Field shapes seen over time are merged, so plots hidden by growing crops,
@@ -1693,6 +1726,8 @@ def sweep(scr):
     pup = puppet_pos(scr)
     if pup is None:                     # puppet hidden (popup, sickle, menu) - don't guess
         return None
+    if LIVE_FIELD:
+        return live_sweep(scr, pup)
     if LAYOUT.get("acc") is None:
         load_lock(scr)
     if LAYOUT.get("locked") and LAYOUT.get("acc") is not None and LAYOUT.get("anchor"):
@@ -1891,6 +1926,8 @@ def lock_outline(scr, p0):
     """Called when the game has just shown the seed menu: the field is bare soil right now, so its
     outline in this picture is exact (no tall wheat covering the ground). Build the grid from it
     and keep it. Returns the new sweep for this picture, or None."""
+    if LIVE_FIELD:
+        return None                                  # no stored outline: the field is read from every picture
     pup = puppet_pos(scr)
     if pup is None or p0 is None:
         return None
@@ -2813,7 +2850,7 @@ def reserve():
     """Wheat to keep: enough seed to replant every field, never less than KEEP_IN_SILO."""
     if LAYOUT.get("plots"):
         # fields never shrink: keep the largest count seen (estimates wobble when plots are hidden)
-        state["plots"] = max(state.get("plots", 0), LAYOUT["plots"])
+        state["plots"] = LAYOUT["plots"] if LIVE_FIELD else max(state.get("plots", 0), LAYOUT["plots"])
     if time.time() < VIS.get("wheat_wait", 0):
         return KEEP_IN_SILO + int(VIS.get("wheat_need", 20)) + 2     # a visitor waits for wheat: keep it for him
     return KEEP_IN_SILO
