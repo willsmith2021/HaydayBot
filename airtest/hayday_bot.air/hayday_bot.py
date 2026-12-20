@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.58"
+VERSION = "5.59"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -880,6 +880,13 @@ def visitor_dialog(scr, v):
     reg = (cx + 15 * k, cy - 330 * k, cx + 255 * k, cy - 190 * k)
     w = scr.find("v_wheat", 0.84, region=reg)
     b = scr.find("v_bread", 0.84, region=reg)
+    if b:
+        # pancakes look like a loaf to the matcher; their orange-red share tells them apart
+        # (bread about 5 %, pancakes with syrup about 25 %)
+        x1, y1, x2, y2 = [int(t) for t in b[3]]
+        c = scr.img[max(0, y1):y2, max(0, x1):x2].astype(np.int16)
+        if c.size and float(((c[:, :, 2] > 200) & (c[:, :, 2] - c[:, :, 1] > 80) & (c[:, :, 0] < 90)).mean()) > 0.12:
+            b = None
     item, hit = None, None
     if w and (not b or w[2] >= b[2]):
         item, hit = "wheat", w
