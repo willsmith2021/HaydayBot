@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.60"
+VERSION = "5.61"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -871,6 +871,47 @@ def save_state():
 VIS = {"next": 0.0, "hold": [], "bad": []}      # visitor round timing, waiting visitors, wrong spots
 
 
+_OCR = {"eng": None, "tried": False}
+
+
+def read_text(img):
+    """Read the words in a small picture with the OCR library (rapidocr, installed by install_ocr.bat).
+    Returns (TEXT in capitals, confidence) or (None, 0) when the library is not there or sees nothing."""
+    if not _OCR["tried"]:
+        _OCR["tried"] = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _OCR["eng"] = RapidOCR()
+            log("text reading is on (OCR library found)")
+        except Exception as e:
+            log("text reading is off - OCR library not installed (%s)" % str(e)[:60])
+    if _OCR["eng"] is None:
+        return None, 0.0
+    best = (None, 0.0)
+    for up in (1, 2):
+        try:
+            a = img if up == 1 else cv2.resize(img, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
+            a = cv2.copyMakeBorder(a, 6, 6, 6, 6, cv2.BORDER_REPLICATE)
+            res, _t = _OCR["eng"](a)
+        except Exception:
+            res = None
+        if not res:
+            continue
+        txt = " ".join(r[1] for r in res).upper()
+        txt = "".join(ch for ch in txt if ch.isalpha() or ch == " ").strip()
+        conf = min(float(r[2]) for r in res)
+        if txt and conf > best[1]:
+            best = (txt, conf)
+    return best
+
+
+def name_is(txt, word):
+    """True when the read text is this word, a wrong letter allowed ("BREAO" is bread, "CORN BREAD" is not)."""
+    import difflib
+    t = txt.replace(" ", "")
+    return abs(len(t) - len(word)) <= 1 and difflib.SequenceMatcher(None, t, word).ratio() >= 0.8
+
+
 NAMES_DIR = os.path.join(RES, "names")       # product names as the game writes them: wheat.png, bread.png,
                                              # other_*.png (known, neither) and new_*.png (seen, not yet sorted)
 
@@ -901,6 +942,14 @@ def visitor_name(scr, v):
     name = strip[max(0, rows[0] - 4):rows[-1] + 5, max(0, cols[0] - 4):cols[-1] + 5]
     if name.shape[1] < 20 * k:
         return None, None
+    txt, conf = read_text(name)
+    if txt and len(txt.replace(" ", "")) >= 3 and conf >= 0.45:
+        VIS["name"] = txt.title()
+        if name_is(txt, "WHEAT"):
+            return "wheat", name
+        if name_is(txt, "BREAD"):
+            return "bread", name
+        return "other", name
     best = (0.0, None)
     try:
         files = sorted(os.listdir(NAMES_DIR))
@@ -959,6 +1008,7 @@ def visitor_dialog(scr, v):
         item = None                      # not alone in the middle: the order has more than one product
     dbg(scr, "v_dialog")
     # the written name beats the picture: look-alikes (pancakes / bread) have different names
+    VIS["name"] = ""
     label, name_img = visitor_name(scr, v)
     if label in ("wheat", "bread"):
         item = label
@@ -1008,8 +1058,8 @@ def visitor_dialog(scr, v):
     if item is None:
         # any other product: served at once when the stock is there, otherwise sent away
         if enough:
-            return answer_yes("of another product")
-        return answer_no("visitor wants something else than wheat/bread and it is not in stock")
+            return answer_yes(VIS.get("name") or "of another product")
+        return answer_no("visitor wants %s and it is not in stock" % (VIS.get("name") or "something else than wheat/bread"))
     cap = state.get("silo_cap" if item == "wheat" else "barn_cap")
     keep = KEEP_IN_SILO if item == "wheat" else 0
     if need is not None and cap and need + keep > cap:
