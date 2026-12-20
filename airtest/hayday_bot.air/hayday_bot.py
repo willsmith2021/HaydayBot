@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.62"
+VERSION = "5.63"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -3752,6 +3752,7 @@ DY_U, DY_V = (27.5, -13.8), (28.0, 13.8)       # one plot along the block's leng
 SOY_STOCK, CORN_STOCK = 12, 6          # sow the feed crops only while the silo has fewer than this
 SOY_SECONDS, CORN_SECONDS = 1200, 300
 MILK_SECONDS, FEED_SECONDS, CREAM_SECONDS = 3600, 600, 1200
+MILK_STOCK = 3              # cows are fed again only when no more milk than this waits in the barn
 
 
 def dairy_st():
@@ -4043,6 +4044,8 @@ def dairy_mill():
     free = dy_free_slots(s, 2)
     busy = 3 - free
     need = COWS - d["feed"] - 3 * busy
+    if d["milk"] > MILK_STOCK + COWS:
+        need = 0                                       # plenty of milk waiting: no new feed for now
     want = min(free, (need + 2) // 3) if need > 0 else 0
     if d["soy"] >= 0 and d["corn"] >= 0:
         want = min(want, d["soy"] // 2, d["corn"])
@@ -4090,7 +4093,9 @@ def dairy_cows():
     d = dairy_st()
     now = time.time()
     milk_due = d["fed"] != 0 and now >= d["fed_at"] + MILK_SECONDS
-    feed_due = d["feed"] >= COWS and (d["fed"] <= 0 or milk_due)
+    # the dairy turns 3 milk an hour into cream, the cows give 5: feed them again only when the milk
+    # in the barn is nearly used up - otherwise milk piles up and fills the barn
+    feed_due = d["feed"] >= COWS and (d["fed"] <= 0 or milk_due) and d["milk"] <= MILK_STOCK
     if not (milk_due or feed_due):
         return
     for job in ("milk", "feed"):
