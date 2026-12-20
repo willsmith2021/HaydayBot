@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.61"
+VERSION = "5.62"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -3223,6 +3223,22 @@ def sell_bread(s):
     return s
 
 
+def cream_tile(s, lst):
+    """The cream bowl in the barn list. Only its left part is compared: the count is drawn over the
+    right part, and a two-digit count hides more of it than the one the picture was cut with."""
+    t = tpl("barn_cream", s.s)
+    tl = t[:, :int(t.shape[1] * 0.68)]
+    x1, y1, x2, y2 = [int(v) for v in lst]
+    reg = s.img[max(0, y1):y2, max(0, x1):x2]
+    if reg.shape[0] < tl.shape[0] or reg.shape[1] < tl.shape[1]:
+        return None
+    r = cv2.matchTemplate(reg, tl, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, loc = cv2.minMaxLoc(r)
+    if mx < 0.80:
+        return None
+    return (x1 + loc[0] + t.shape[1] / 2.0, y1 + loc[1] + t.shape[0] / 2.0, float(mx))
+
+
 def list_cream(cs, s, keep, dry=False):
     """One crate of cream at the highest price: only what the barn has above `keep` (up to 10).
     dry=True goes through every step but does not press 'Put on sale'. Returns the number listed."""
@@ -3251,7 +3267,7 @@ def list_cream(cs, s, keep, dry=False):
     lst = (185 * k, 95 * k, 535 * k, 520 * k)
     h = None
     for i in range(7):
-        h = s.find("barn_cream", 0.78, region=lst)
+        h = cream_tile(s, lst)
         if h and h[1] < 425 * k:
             break                                    # the whole tile with its number is in view
         if not hayday_in_front():
