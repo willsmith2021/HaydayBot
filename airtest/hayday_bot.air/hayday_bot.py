@@ -11,7 +11,7 @@ Loop:  zoom out -> harvest all ripe wheat -> replant every empty field
           or the silo is full.  Never taps diamond / speed-up / "+" buttons.
 """
 __author__ = "FarmBot"
-VERSION = "5.59"
+VERSION = "5.60"
 
 import os, sys, time, json, random, shutil, faulthandler
 if sys.stdout is None or sys.stderr is None:       # started with pythonw (no window): write output to a file
@@ -795,6 +795,8 @@ def read_number(img, dark=False):
             if sc > bs:
                 best, bs = d, sc
         if bs < 0.6:
+            if dark and not out:
+                continue             # a white bit of the product picture left of the number - not a digit
             return None
         out += str(best)
     return int(out) if out and len(out) <= 3 else None
@@ -869,6 +871,67 @@ def save_state():
 VIS = {"next": 0.0, "hold": [], "bad": []}      # visitor round timing, waiting visitors, wrong spots
 
 
+NAMES_DIR = os.path.join(RES, "names")       # product names as the game writes them: wheat.png, bread.png,
+                                             # other_*.png (known, neither) and new_*.png (seen, not yet sorted)
+
+
+def visitor_name(scr, v):
+    """Tap the product picture of the open visitor dialog: the game then shows a small bubble with the
+    product's NAME. Returns (label, name picture): label 'wheat' / 'bread' / 'other' when the name is one
+    the bot knows, None when it is new (then it is stored as new_N.png) or when no bubble came up."""
+    k = scr.s
+    cx, cy = v[0], v[1]
+    TOUCH.tap(int(cx + 108 * k), int(cy - 247 * k))
+    sleep(0.55)
+    s = shot()
+    if not s.find("visitor_wait", 0.80):
+        return None, None
+    x1, x2 = int(cx + 25 * k), int(cx + 197 * k)
+    y1, y2 = int(max(0, cy - 396 * k)), int(max(0, cy - 364 * k))
+    strip = s.img[y1:y2, max(0, x1):x2]
+    if strip.size == 0 or strip.shape[0] < 20 * k:
+        return None, None
+    c = strip.astype(np.int16)
+    paper = (c[:, :, 2] > 225) & (c[:, :, 1] > 215) & (c[:, :, 0] > 180) & (c[:, :, 0] < 232)   # the bubble
+    ink = c.min(2) > 240                                                                      # white letters
+    if paper.mean() < 0.35 or ink.mean() < 0.03:
+        return None, None
+    cols = np.where(ink.sum(0) >= 2)[0]
+    rows = np.where(ink.sum(1) >= 2)[0]
+    name = strip[max(0, rows[0] - 4):rows[-1] + 5, max(0, cols[0] - 4):cols[-1] + 5]
+    if name.shape[1] < 20 * k:
+        return None, None
+    best = (0.0, None)
+    try:
+        files = sorted(os.listdir(NAMES_DIR))
+    except Exception:
+        files = []
+    for f in files:
+        if not f.endswith(".png"):
+            continue
+        t = cv2.imread(os.path.join(NAMES_DIR, f))
+        if t is None:
+            continue
+        if abs(k - 1.0) > 0.02:
+            t = cv2.resize(t, None, fx=k, fy=k)
+        if abs(t.shape[1] - name.shape[1]) > 8 * k or t.shape[0] > strip.shape[0] or t.shape[1] > strip.shape[1]:
+            continue                               # another length: another word
+        sc = float(cv2.matchTemplate(strip, t, cv2.TM_CCOEFF_NORMED).max())
+        if sc > best[0]:
+            best = (sc, f)
+    if best[0] >= 0.88:
+        lab = best[1].split(".")[0].split("_")[0]
+        return (lab if lab in ("wheat", "bread", "other") else None), name
+    try:                                           # a name not seen before: keep it, to be sorted later
+        os.makedirs(NAMES_DIR, exist_ok=True)
+        n = len([f for f in files if f.startswith("new_")]) + 1
+        if n <= 60:
+            cv2.imwrite(os.path.join(NAMES_DIR, "new_%02d.png" % n), name)
+    except Exception:
+        pass
+    return None, name
+
+
 def visitor_dialog(scr, v):
     """Answer an open visitor dialog by the owner's rule:
        wheat or bread and we have enough -> 'Yes, here you go'
@@ -895,6 +958,18 @@ def visitor_dialog(scr, v):
     if hit and abs(hit[0] - (cx + 117 * k)) > 40 * k:
         item = None                      # not alone in the middle: the order has more than one product
     dbg(scr, "v_dialog")
+    # the written name beats the picture: look-alikes (pancakes / bread) have different names
+    label, name_img = visitor_name(scr, v)
+    if label in ("wheat", "bread"):
+        item = label
+    elif label == "other":
+        item = None
+    elif name_img is not None and item == "wheat" and w and w[2] >= 0.93:
+        try:                             # the wheat picture is unmistakable: learn how its name is written
+            if not os.path.exists(os.path.join(NAMES_DIR, "wheat.png")):
+                cv2.imwrite(os.path.join(NAMES_DIR, "wheat.png"), name_img)
+        except Exception:
+            pass
     # "have / need" under the product: our own count is white when it is enough, red when it is not.
     # Read both numbers (white digits only): a red or unreadable count means "not enough".
     yy1, yy2 = int(cy - 244 * k), int(cy - 200 * k)
